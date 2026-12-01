@@ -41,6 +41,8 @@ public class CarWidgetProvider extends AppWidgetProvider {
 
     /** 向奥智联进程请求一次车况数据（模块收到后读库并回推 DATA 广播） */
     private void requestDataPull(Context context) {
+        // 先无界面唤醒奥智联进程，进程没启动也能拉到车况
+        WakeUtil.ensureAudiAlive(context);
         try {
             Intent i = new Intent(ACTION_CMD);
             i.setPackage("com.kdwl.audi");
@@ -88,6 +90,9 @@ public class CarWidgetProvider extends AppWidgetProvider {
                     .putString("status_kind", isRefresh ? "refresh" : "cmd")
                     .apply();
             refreshAll(context);
+            // 奥智联进程可能被杀，先无界面把它拉起来（LSP 注入后会自动推数据）。
+            // 这样点刷新/按钮不再要求用户手动打开 App。
+            WakeUtil.ensureAudiAlive(context);
             try {
                 Intent f = new Intent(ACTION_CMD);
                 f.setPackage("com.kdwl.audi");
@@ -101,14 +106,14 @@ public class CarWidgetProvider extends AppWidgetProvider {
                     SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
                     if (s.getLong("status_at", 0L) < clickAt) {
                         SharedPreferences.Editor se = s.edit()
-                                .putString("status", isRefresh ? "刷新失败·开App" : "无响应·开App一次");
-                        // 刷新失败时保留 refresh 标记，待后续任意 DATA 到达自动清除失败提示
+                                .putString("status", isRefresh ? "刷新较慢·稍候" : "无响应·稍候重试");
+                        // 保留 refresh 标记，待后续任意 DATA 到达自动清除提示
                         if (!isRefresh) se.putString("status_kind", "");
                         se.apply();
                         refreshAll(app);
                     }
                 }
-            }, 7000);
+            }, 12000);
             return;
         }
 
