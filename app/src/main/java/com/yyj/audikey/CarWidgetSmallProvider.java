@@ -1,0 +1,168 @@
+package com.yyj.audikey;
+
+import android.app.PendingIntent;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProvider;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.widget.RemoteViews;
+
+/**
+ * 2×2 紧凑版小部件：车图 + 续航/油量 + 解锁/上锁两个按钮。
+ *
+ * 与 4×2 共用同一份数据缓存（SharedPreferences: audikey_widget），
+ * 模块推来的 DATA / STATUS 广播两个部件都会收到，各自刷新自己。
+ */
+public class CarWidgetSmallProvider extends AppWidgetProvider {
+
+    private static final String SP = "audikey_widget";
+
+    private static final android.os.Handler H =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private static Runnable sClearStatus;
+
+    @Override
+    public void onUpdate(Context context, AppWidgetManager mgr, int[] ids) {
+        for (int id : ids) {
+            mgr.updateAppWidget(id, buildViews(context, id));
+        }
+    }
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        super.onReceive(context, intent);
+        String action = intent.getAction();
+
+        if (CarWidgetProvider.ACTION_CMD.equals(action)) {
+            final String cmd = intent.getStringExtra("cmd");
+            if (cmd == null) return;
+            final long clickAt = System.currentTimeMillis();
+            final Context app = context.getApplicationContext();
+            context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
+                    .putString("status", labelOf(cmd) + " 发送中")
+                    .putLong("status_at", 0L)
+                    .apply();
+            refreshAll(context);
+            try {
+                Intent f = new Intent(CarWidgetProvider.ACTION_CMD);
+                f.setPackage("com.kdwl.audi");
+                f.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                f.putExtra("cmd", cmd);
+                context.sendBroadcast(f);
+            } catch (Throwable ignored) { }
+            H.postDelayed(new Runnable() {
+                @Override public void run() {
+                    SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
+                    if (s.getLong("status_at", 0L) < clickAt) {
+                        s.edit().putString("status", "无响应").apply();
+                        refreshAll(app);
+                    }
+                }
+            }, 7000);
+            return;
+        }
+
+        if (CarWidgetProvider.ACTION_DATA.equals(action)) {
+            // 两个部件都写一遍，保证只装了 2×2 时数据也能落地
+            SharedPreferences.Editor e =
+                    context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit();
+            e.putString("range", intent.getStringExtra("range"));
+            e.putString("fuel", intent.getStringExtra("fuel"));
+            e.putString("fuelPct", intent.getStringExtra("fuelPct"));
+            e.putString("tempOut", intent.getStringExtra("tempOut"));
+            e.putString("tempIn", intent.getStringExtra("tempIn"));
+            e.putString("mileage", intent.getStringExtra("mileage"));
+            e.putString("time", intent.getStringExtra("time"));
+            int online = intent.getIntExtra("online", -1);
+            if (online >= 0) e.putInt("online", online);
+            e.apply();
+            refreshAll(context);
+        } else if (CarWidgetProvider.ACTION_STATUS.equals(action)) {
+            final String st = intent.getStringExtra("status");
+            context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
+                    .putString("status", st == null ? "" : st)
+                    .putLong("status_at", System.currentTimeMillis())
+                    .apply();
+            refreshAll(context);
+            if (sClearStatus != null) H.removeCallbacks(sClearStatus);
+            final Context app = context.getApplicationContext();
+            sClearStatus = new Runnable() {
+                @Override public void run() {
+                    app.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
+                            .putString("status", "").apply();
+                    refreshAll(app);
+                }
+            };
+            H.postDelayed(sClearStatus, 4000);
+        }
+    }
+
+    private void refreshAll(Context context) {
+        AppWidgetManager mgr = AppWidgetManager.getInstance(context);
+        int[] ids = mgr.getAppWidgetIds(
+                new android.content.ComponentName(context, getClass()));
+        for (int id : ids) {
+            mgr.updateAppWidget(id, buildViews(context, id));
+        }
+    }
+
+    /** 布局资源，深色子类覆盖此方法即可复用全部逻辑 */
+    protected int getLayoutRes() {
+        return R.layout.widget_2x2;
+    }
+
+    /** 深色子类覆盖：状态点用深绿 */
+    protected int getOnlineDotRes(boolean online) {
+        return online ? R.drawable.dot_green : R.drawable.dot_gray;
+    }
+
+    protected RemoteViews buildViews(Context context, int widgetId) {
+        RemoteViews v = new RemoteViews(context.getPackageName(), getLayoutRes());
+        SharedPreferences sp = context.getSharedPreferences(SP, Context.MODE_PRIVATE);
+
+        String range = sp.getString("range", "--");
+        String fuelPct = sp.getString("fuelPct", "0");
+        String time = sp.getString("time", "--:--");
+        String status = sp.getString("status", "");
+
+        v.setTextViewText(R.id.widget_range_s, isBlank(range) ? "N/A" : range);
+        v.setTextViewText(R.id.widget_fuel_s, isBlank(fuelPct) ? "N/A" : fuelPct);
+        v.setTextViewText(R.id.widget_time_s, isBlank(status) ? time : shortStatus(status));
+        int online = sp.getInt("online", 1);
+        v.setImageViewResource(R.id.widget_online_s, getOnlineDotRes(online == 1));
+
+        v.setOnClickPendingIntent(R.id.btn_unlock_s, cmdIntent(context, "unlock"));
+        v.setOnClickPendingIntent(R.id.btn_lock_s, cmdIntent(context, "lock"));
+        return v;
+    }
+
+    private boolean isBlank(String s) {
+        return s == null || s.length() == 0 || "--".equals(s) || "0".equals(s);
+    }
+
+    /** 2×2 顶部徽章窄，状态文案太长会撑爆；超过 9 个字只留前半段 */
+    private static String shortStatus(String s) {
+        if (s == null) return "";
+        if (s.length() <= 9) return s;
+        int sp = s.indexOf(' ');
+        if (sp > 0 && sp <= 8) return s.substring(0, sp) + "…";
+        return s.substring(0, 8) + "…";
+    }
+
+    private PendingIntent cmdIntent(Context context, String cmd) {
+        Intent i = new Intent(CarWidgetProvider.ACTION_CMD);
+        i.setClass(context, getClass());
+        i.putExtra("cmd", cmd);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (android.os.Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(context, cmd.hashCode() + 1, i, flags);
+    }
+
+    private static String labelOf(String cmd) {
+        if ("unlock".equals(cmd)) return "解锁";
+        if ("lock".equals(cmd)) return "上锁";
+        if ("search".equals(cmd)) return "寻车";
+        return "操作";
+    }
+}
