@@ -46,6 +46,7 @@ public class CarWidgetProvider extends AppWidgetProvider {
             i.setPackage("com.kdwl.audi");
             i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             i.putExtra("cmd", "data");
+            i.putExtra("fuel", Config.getFuel(context));
             context.sendBroadcast(i);
         } catch (Throwable ignored) { }
     }
@@ -62,6 +63,23 @@ public class CarWidgetProvider extends AppWidgetProvider {
             if (cmd == null) return;
             final long clickAt = System.currentTimeMillis();
             final Context app = context.getApplicationContext();
+
+            // 危险指令（启动/熄火/后备箱/空调）二次确认，防口袋误触：
+            // 第一次点 → 显示"再点一次确认"，5 秒内再点同一个才真正下发。
+            if (Config.isDangerous(cmd)) {
+                SharedPreferences cf = context.getSharedPreferences(SP, Context.MODE_PRIVATE);
+                String pend = cf.getString("pend_cmd", "");
+                long pendAt = cf.getLong("pend_at", 0L);
+                if (!cmd.equals(pend) || clickAt - pendAt > 5000L) {
+                    cf.edit().putString("pend_cmd", cmd).putLong("pend_at", clickAt).apply();
+                    cf.edit().putString("status", Config.labelOf(cmd) + "? 再点一次")
+                            .putLong("status_at", 0L).putString("status_kind", "cmd").apply();
+                    refreshAll(context);
+                    return;
+                }
+                cf.edit().putString("pend_cmd", "").putLong("pend_at", 0L).apply();
+            }
+
             // 点时间徽章 = 主动刷新车况（data），与解锁/上锁区分开：文案不同、收到数据即清状态。
             final boolean isRefresh = "data".equals(cmd);
             context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
@@ -75,6 +93,7 @@ public class CarWidgetProvider extends AppWidgetProvider {
                 f.setPackage("com.kdwl.audi");
                 f.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
                 f.putExtra("cmd", cmd);
+                f.putExtra("fuel", Config.getFuel(context));
                 context.sendBroadcast(f);
             } catch (Throwable ignored) { }
             H.postDelayed(new Runnable() {
@@ -106,10 +125,22 @@ public class CarWidgetProvider extends AppWidgetProvider {
             e.putString("time", intent.getStringExtra("time"));
             int online = intent.getIntExtra("online", -1);
             if (online >= 0) e.putInt("online", online);
-            // 若这次 DATA 是由"点时间徽章"触发的，清掉"刷新中…"，让徽章立刻恢复成新时间戳
+            // 油耗模式/自动值/采样历史写进 Config.SP，供设置页读取核对
+            String fuelAuto = intent.getStringExtra("fuelAuto");
+            String fuelSamples = intent.getStringExtra("fuelSamples");
+            String fuelMode = intent.getStringExtra("fuelMode");
+            SharedPreferences.Editor ce = context.getSharedPreferences(
+                    Config.SP, Context.MODE_PRIVATE).edit();
+            if (fuelAuto != null) ce.putString(Config.K_FUEL_AUTO, fuelAuto);
+            if (fuelSamples != null) ce.putString(Config.K_FUEL_SAMPLES, fuelSamples);
+            if (fuelMode != null) ce.putString(Config.K_FUEL_MODE, fuelMode);
+            ce.apply();
+            // 若这次 DATA 是由"点时间徽章"触发的，清掉"刷新中…"并标记已响应，
+            // 让徽章恢复新时间戳，同时阻止 7 秒超时回调误报"刷新失败"。
             if ("refresh".equals(sp.getString("status_kind", ""))) {
                 e.putString("status", "");
                 e.putString("status_kind", "");
+                e.putLong("status_at", System.currentTimeMillis());
             }
             e.apply();
             refreshAll(context);
@@ -178,6 +209,7 @@ public class CarWidgetProvider extends AppWidgetProvider {
         String mileage = sp.getString("mileage", "--");
         String time = sp.getString("time", "--:--");
 
+        v.setTextViewText(R.id.widget_title, Config.getTitle4(context));
         v.setTextViewText(R.id.widget_range, range);
         v.setTextViewText(R.id.widget_fuel_lbl, "剩余续航 · 油量 " + fuelPct + "%");
         v.setTextViewText(R.id.widget_temp_out, isBlank(tempOut) ? "N/A" : tempOut + "°");
@@ -209,16 +241,43 @@ public class CarWidgetProvider extends AppWidgetProvider {
 
         // 点时间徽章 = 主动刷新一次车况（进程存活时有效）
         v.setOnClickPendingIntent(R.id.widget_time, cmdIntent(context, "data"));
-        v.setOnClickPendingIntent(R.id.btn_unlock, cmdIntent(context, "unlock"));
-        v.setOnClickPendingIntent(R.id.btn_lock, cmdIntent(context, "lock"));
-        v.setOnClickPendingIntent(R.id.btn_search, cmdIntent(context, "search"));
-        v.setOnClickPendingIntent(R.id.btn_more, openAppIntent(context));
+        // 四个按钮功能按设置页配置动态绑定；文字用短名（去掉验证标注）
+        int[] btnIds = {R.id.btn_unlock, R.id.btn_lock, R.id.btn_search, R.id.btn_more};
+        for (int i = 0; i < 4; i++) {
+            String cmd = Config.getBtn4(context, i);
+            v.setTextViewText(btnIds[i], Config.labelOf(cmd));
+            bindButton(context, v, btnIds[i], cmd, i);
+        }
 
         return v;
     }
 
     private boolean isBlank(String s) {
         return s == null || s.length() == 0 || "--".equals(s);
+    }
+
+    /**
+     * 按配置给按钮绑定点击：none=禁用；more=打开奥智联 App；
+     * 其余（含 data/control）统一走 CMD 回环，由 onReceive 处理超时和二次确认。
+     * requestCode 用 slot 而不是 cmd.hashCode，避免两个按钮配了同一个 cmd 时 PendingIntent 互相覆盖。
+     */
+    private void bindButton(Context context, RemoteViews v, int btnId, String cmd, int slot) {
+        if ("none".equals(cmd)) {
+            v.setOnClickPendingIntent(btnId, null);
+            return;
+        }
+        if ("more".equals(cmd)) {
+            v.setOnClickPendingIntent(btnId, openAppIntent(context));
+            return;
+        }
+        Intent i = new Intent(ACTION_CMD);
+        i.setClass(context, getClass());
+        i.putExtra("cmd", cmd);
+        i.putExtra("slot", slot);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (android.os.Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+        v.setOnClickPendingIntent(btnId,
+                PendingIntent.getBroadcast(context, 100 + slot, i, flags));
     }
 
     /** 按下按钮 → 先回到本部件（亮"发送中"并盯超时），再由 onReceive 转发给模块执行 */
