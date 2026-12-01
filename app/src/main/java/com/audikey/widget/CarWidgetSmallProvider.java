@@ -62,6 +62,8 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
                     .putString("status_kind", isRefresh ? "refresh" : "cmd")
                     .apply();
             refreshAll(context);
+            // 奥智联进程可能被杀，先无界面把它拉起来（LSP 注入后会自动推数据）。
+            WakeUtil.ensureAudiAlive(context);
             try {
                 Intent f = new Intent(CarWidgetProvider.ACTION_CMD);
                 f.setPackage("com.kdwl.audi");
@@ -75,13 +77,13 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
                     SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
                     if (s.getLong("status_at", 0L) < clickAt) {
                         SharedPreferences.Editor se = s.edit()
-                                .putString("status", isRefresh ? "刷新失败" : "无响应");
+                                .putString("status", isRefresh ? "刷新较慢·稍候" : "无响应·稍候重试");
                         if (!isRefresh) se.putString("status_kind", "");
                         se.apply();
                         refreshAll(app);
                     }
                 }
-            }, 7000);
+            }, 12000);
             return;
         }
 
