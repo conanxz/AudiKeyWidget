@@ -18,6 +18,23 @@
             android:name="xposedminversion"
             android:value="82" />
 
+        <!-- 设置页：油耗 / 车型名 / 按钮功能 -->
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="true"
+            android:label="车控设置"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- LSPosed 模块设置入口识别用 -->
+            <intent-filter>
+                <action android:name="android.intent.action.APPLICATION_PREFERENCES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <!-- 桌面小部件：4×2 完整版 -->
         <receiver
             android:name=".CarWidgetProvider"
