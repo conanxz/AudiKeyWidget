@@ -10,8 +10,8 @@ android {
         applicationId 'com.audikey.widget'
         minSdk 28
         targetSdk 35
-        versionCode 31
-        versionName '6.0'
+        versionCode 32
+        versionName '6.1'
     }
 
     buildTypes {
