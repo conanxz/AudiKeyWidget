@@ -241,6 +241,10 @@ public class CarWidgetProvider extends AppWidgetProvider {
 
         // 点时间徽章 = 主动刷新一次车况（进程存活时有效）
         v.setOnClickPendingIntent(R.id.widget_time, cmdIntent(context, "data"));
+        // 点剩余续航数字 / 油量标签 = 直接进入设置页（最直观的入口）
+        PendingIntent setPi = openSettingsIntent(context);
+        v.setOnClickPendingIntent(R.id.widget_range, setPi);
+        v.setOnClickPendingIntent(R.id.widget_fuel_lbl, setPi);
         // 四个按钮功能按设置页配置动态绑定；文字用短名（去掉验证标注）
         int[] btnIds = {R.id.btn_unlock, R.id.btn_lock, R.id.btn_search, R.id.btn_more};
         for (int i = 0; i < 4; i++) {
@@ -278,6 +282,14 @@ public class CarWidgetProvider extends AppWidgetProvider {
         if (android.os.Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
         v.setOnClickPendingIntent(btnId,
                 PendingIntent.getBroadcast(context, 100 + slot, i, flags));
+    }
+
+    /** 点续航数字 → 打开本模块设置页（油耗/车型/按钮配置） */
+    private PendingIntent openSettingsIntent(Context context) {
+        Intent i = new Intent(context, SettingsActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        return PendingIntent.getActivity(context, 1005, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     /** 按下按钮 → 先回到本部件（亮"发送中"并盯超时），再由 onReceive 转发给模块执行 */
