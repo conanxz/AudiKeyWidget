@@ -62,9 +62,12 @@ public class CarWidgetProvider extends AppWidgetProvider {
             if (cmd == null) return;
             final long clickAt = System.currentTimeMillis();
             final Context app = context.getApplicationContext();
+            // 点时间徽章 = 主动刷新车况（data），与解锁/上锁区分开：文案不同、收到数据即清状态。
+            final boolean isRefresh = "data".equals(cmd);
             context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
-                    .putString("status", labelOf(cmd) + " 发送中")
+                    .putString("status", isRefresh ? "刷新中…" : labelOf(cmd) + " 发送中")
                     .putLong("status_at", 0L)
+                    .putString("status_kind", isRefresh ? "refresh" : "cmd")
                     .apply();
             refreshAll(context);
             try {
@@ -78,7 +81,11 @@ public class CarWidgetProvider extends AppWidgetProvider {
                 @Override public void run() {
                     SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
                     if (s.getLong("status_at", 0L) < clickAt) {
-                        s.edit().putString("status", "无响应·开App一次").apply();
+                        SharedPreferences.Editor se = s.edit()
+                                .putString("status", isRefresh ? "刷新失败·开App" : "无响应·开App一次");
+                        // 刷新失败时保留 refresh 标记，待后续任意 DATA 到达自动清除失败提示
+                        if (!isRefresh) se.putString("status_kind", "");
+                        se.apply();
                         refreshAll(app);
                     }
                 }
@@ -88,8 +95,8 @@ public class CarWidgetProvider extends AppWidgetProvider {
 
         if (ACTION_DATA.equals(action)) {
             // 模块推来的车况数据，落缓存再刷新
-            SharedPreferences.Editor e =
-                    context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit();
+            SharedPreferences sp = context.getSharedPreferences(SP, Context.MODE_PRIVATE);
+            SharedPreferences.Editor e = sp.edit();
             e.putString("range", intent.getStringExtra("range"));
             e.putString("fuel", intent.getStringExtra("fuel"));
             e.putString("fuelPct", intent.getStringExtra("fuelPct"));
@@ -99,6 +106,11 @@ public class CarWidgetProvider extends AppWidgetProvider {
             e.putString("time", intent.getStringExtra("time"));
             int online = intent.getIntExtra("online", -1);
             if (online >= 0) e.putInt("online", online);
+            // 若这次 DATA 是由"点时间徽章"触发的，清掉"刷新中…"，让徽章立刻恢复成新时间戳
+            if ("refresh".equals(sp.getString("status_kind", ""))) {
+                e.putString("status", "");
+                e.putString("status_kind", "");
+            }
             e.apply();
             refreshAll(context);
         } else if (ACTION_STATUS.equals(action)) {
@@ -107,6 +119,7 @@ public class CarWidgetProvider extends AppWidgetProvider {
             context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
                     .putString("status", st == null ? "" : st)
                     .putLong("status_at", System.currentTimeMillis())
+                    .putString("status_kind", "")
                     .apply();
             refreshAll(context);
             if (sClearStatus != null) H.removeCallbacks(sClearStatus);
@@ -194,6 +207,8 @@ public class CarWidgetProvider extends AppWidgetProvider {
             v.setProgressBar(R.id.widget_fuel_bar, 100, p, false);
         } catch (Throwable ignored) { }
 
+        // 点时间徽章 = 主动刷新一次车况（进程存活时有效）
+        v.setOnClickPendingIntent(R.id.widget_time, cmdIntent(context, "data"));
         v.setOnClickPendingIntent(R.id.btn_unlock, cmdIntent(context, "unlock"));
         v.setOnClickPendingIntent(R.id.btn_lock, cmdIntent(context, "lock"));
         v.setOnClickPendingIntent(R.id.btn_search, cmdIntent(context, "search"));
