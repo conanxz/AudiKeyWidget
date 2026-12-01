@@ -1,0 +1,236 @@
+package com.yyj.audikey;
+
+import android.app.PendingIntent;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProvider;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.widget.RemoteViews;
+
+/**
+ * 奥智联车控桌面小部件。
+ *
+ * 数据来源：模块在奥智联进程内 hook 到车况后，通过广播 com.yyj.audikey.DATA 把
+ *           续航/油量/温度/里程丢过来，本部件收到后缓存并刷新显示。
+ * 按钮：解锁/上锁/寻车/更多 → 发广播 com.yyj.audikey.CMD（由模块在奥智联进程内执行）。
+ *       更多 → 直接打开奥智联 App。
+ *
+ * 注意：小部件在桌面进程，和奥智联进程是两个进程；
+ *       真正发蓝牙指令靠模块在奥智联进程里跑，所以前提是奥智联进程存活 + 已连车的蓝牙。
+ */
+public class CarWidgetProvider extends AppWidgetProvider {
+
+    public static final String ACTION_DATA = "com.yyj.audikey.DATA";
+    public static final String ACTION_CMD = "com.yyj.audikey.CMD";
+    public static final String ACTION_STATUS = "com.yyj.audikey.STATUS";
+    private static final String SP = "audikey_widget";
+
+    /** 用于状态提示自动恢复成时间 */
+    private static final android.os.Handler H =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private static Runnable sClearStatus;
+
+    @Override
+    public void onUpdate(Context context, AppWidgetManager mgr, int[] ids) {
+        for (int id : ids) {
+            mgr.updateAppWidget(id, buildViews(context, id));
+        }
+        requestDataPull(context);
+    }
+
+    /** 向奥智联进程请求一次车况数据（模块收到后读库并回推 DATA 广播） */
+    private void requestDataPull(Context context) {
+        try {
+            Intent i = new Intent(ACTION_CMD);
+            i.setPackage("com.kdwl.audi");
+            i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            i.putExtra("cmd", "data");
+            context.sendBroadcast(i);
+        } catch (Throwable ignored) { }
+    }
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        super.onReceive(context, intent);
+        String action = intent.getAction();
+
+        if (ACTION_CMD.equals(action)) {
+            // 按钮点击先回到自己：本地立刻亮"发送中"，再转发给奥智联进程执行。
+            // 这样即便模块侧没跑起来，用户也能在 7 秒后看到"无响应"，而不是一片死寂。
+            final String cmd = intent.getStringExtra("cmd");
+            if (cmd == null) return;
+            final long clickAt = System.currentTimeMillis();
+            final Context app = context.getApplicationContext();
+            context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
+                    .putString("status", labelOf(cmd) + " 发送中")
+                    .putLong("status_at", 0L)
+                    .apply();
+            refreshAll(context);
+            try {
+                Intent f = new Intent(ACTION_CMD);
+                f.setPackage("com.kdwl.audi");
+                f.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                f.putExtra("cmd", cmd);
+                context.sendBroadcast(f);
+            } catch (Throwable ignored) { }
+            H.postDelayed(new Runnable() {
+                @Override public void run() {
+                    SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
+                    if (s.getLong("status_at", 0L) < clickAt) {
+                        s.edit().putString("status", "无响应·开App一次").apply();
+                        refreshAll(app);
+                    }
+                }
+            }, 7000);
+            return;
+        }
+
+        if (ACTION_DATA.equals(action)) {
+            // 模块推来的车况数据，落缓存再刷新
+            SharedPreferences.Editor e =
+                    context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit();
+            e.putString("range", intent.getStringExtra("range"));
+            e.putString("fuel", intent.getStringExtra("fuel"));
+            e.putString("fuelPct", intent.getStringExtra("fuelPct"));
+            e.putString("tempOut", intent.getStringExtra("tempOut"));
+            e.putString("tempIn", intent.getStringExtra("tempIn"));
+            e.putString("mileage", intent.getStringExtra("mileage"));
+            e.putString("time", intent.getStringExtra("time"));
+            int online = intent.getIntExtra("online", -1);
+            if (online >= 0) e.putInt("online", online);
+            e.apply();
+            refreshAll(context);
+        } else if (ACTION_STATUS.equals(action)) {
+            // 模块推来的执行结果：先显示出来，4 秒后自动恢复成更新时间
+            final String st = intent.getStringExtra("status");
+            context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
+                    .putString("status", st == null ? "" : st)
+                    .putLong("status_at", System.currentTimeMillis())
+                    .apply();
+            refreshAll(context);
+            if (sClearStatus != null) H.removeCallbacks(sClearStatus);
+            final Context app = context.getApplicationContext();
+            sClearStatus = new Runnable() {
+                @Override public void run() {
+                    app.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
+                            .putString("status", "").apply();
+                    refreshAll(app);
+                }
+            };
+            H.postDelayed(sClearStatus, 4000);
+        }
+    }
+
+    private static String labelOf(String cmd) {
+        if ("unlock".equals(cmd)) return "解锁";
+        if ("lock".equals(cmd)) return "上锁";
+        if ("search".equals(cmd)) return "寻车";
+        return "操作";
+    }
+
+    private void refreshAll(Context context) {
+        AppWidgetManager mgr = AppWidgetManager.getInstance(context);
+        int[] ids = mgr.getAppWidgetIds(
+                new android.content.ComponentName(context, getClass()));
+        for (int id : ids) {
+            mgr.updateAppWidget(id, buildViews(context, id));
+        }
+    }
+
+    /** 布局资源，深色子类覆盖此方法即可复用全部逻辑 */
+    protected int getLayoutRes() {
+        return R.layout.widget_4x2;
+    }
+
+    /** 深色子类覆盖：状态点用深绿而不是浅绿 */
+    protected int getOnlineDotRes(boolean online) {
+        return online ? R.drawable.dot_green : R.drawable.dot_gray;
+    }
+
+    /** 电瓶电压文字颜色（浅色主题）：正常深色、亏电红、无数据灰。深色子类覆盖。 */
+    protected int getVoltaColor(boolean low, boolean blank) {
+        if (blank) return 0xFF5F5E5A;
+        return low ? 0xFFC0392B : 0xFF2C2C2A;
+    }
+
+    protected RemoteViews buildViews(Context context, int widgetId) {
+        RemoteViews v = new RemoteViews(context.getPackageName(), getLayoutRes());
+        SharedPreferences sp = context.getSharedPreferences(SP, Context.MODE_PRIVATE);
+
+        String range = sp.getString("range", "--");
+        String fuelPct = sp.getString("fuelPct", "0");
+        String tempOut = sp.getString("tempOut", "--");
+        String tempIn = sp.getString("tempIn", "--");
+        String mileage = sp.getString("mileage", "--");
+        String time = sp.getString("time", "--:--");
+
+        v.setTextViewText(R.id.widget_range, range);
+        v.setTextViewText(R.id.widget_fuel_lbl, "剩余续航 · 油量 " + fuelPct + "%");
+        v.setTextViewText(R.id.widget_temp_out, isBlank(tempOut) ? "N/A" : tempOut + "°");
+        // 第二行是电瓶电压：低于 12.0V 标红提醒亏电
+        if (isBlank(tempIn)) {
+            v.setTextViewText(R.id.widget_temp_in, "N/A");
+            v.setTextViewTextSize(R.id.widget_temp_in,
+                    android.util.TypedValue.COMPLEX_UNIT_SP, 14);
+            v.setTextColor(R.id.widget_temp_in, getVoltaColor(false, true));
+        } else {
+            v.setTextViewText(R.id.widget_temp_in, tempIn + "V");
+            v.setTextViewTextSize(R.id.widget_temp_in,
+                    android.util.TypedValue.COMPLEX_UNIT_SP, 19);
+            boolean low = false;
+            try { low = Float.parseFloat(tempIn) < 12.0f; } catch (Throwable ignored) { }
+            v.setTextColor(R.id.widget_temp_in, getVoltaColor(low, false));
+        }
+        v.setTextViewText(R.id.widget_mileage, mileage);
+        // 车在线=绿点，离线=灰点
+        int online = sp.getInt("online", 1);
+        v.setImageViewResource(R.id.widget_online, getOnlineDotRes(online == 1));
+        // 时间徽章兼作状态提示：执行结果出来时优先显示结果，4 秒后恢复成更新时间
+        String status = sp.getString("status", "");
+        v.setTextViewText(R.id.widget_time, isBlank(status) ? time + " 更新" : status);
+        try {
+            int p = Integer.parseInt(fuelPct);
+            v.setProgressBar(R.id.widget_fuel_bar, 100, p, false);
+        } catch (Throwable ignored) { }
+
+        v.setOnClickPendingIntent(R.id.btn_unlock, cmdIntent(context, "unlock"));
+        v.setOnClickPendingIntent(R.id.btn_lock, cmdIntent(context, "lock"));
+        v.setOnClickPendingIntent(R.id.btn_search, cmdIntent(context, "search"));
+        v.setOnClickPendingIntent(R.id.btn_more, openAppIntent(context));
+
+        return v;
+    }
+
+    private boolean isBlank(String s) {
+        return s == null || s.length() == 0 || "--".equals(s);
+    }
+
+    /** 按下按钮 → 先回到本部件（亮"发送中"并盯超时），再由 onReceive 转发给模块执行 */
+    private PendingIntent cmdIntent(Context context, String cmd) {
+        Intent i = new Intent(ACTION_CMD);
+        // 显式指定组件：这样广播一定回到本部件的 onReceive，而不是所有同名广播接收器
+        i.setClass(context, getClass());
+        i.putExtra("cmd", cmd);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (android.os.Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(context, cmd.hashCode(), i, flags);
+    }
+
+    /**
+     * 更多 → 打开奥智联 App 主界面。
+     *
+     * 必须用显式 ComponentName：Android 11+ 有包可见性限制，
+     * getLaunchIntentForPackage() 在本应用没有声明 <queries> 时直接返回 null，
+     * 之前就是因此退化成空 Intent，启动被系统拒绝（result code=-91），按钮像坏了一样。
+     */
+    private PendingIntent openAppIntent(Context context) {
+        Intent i = new Intent();
+        i.setComponent(new android.content.ComponentName(
+                "com.kdwl.audi", "io.dcloud.PandoraEntry"));
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (android.os.Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getActivity(context, 1001, i, flags);
+    }
+}
