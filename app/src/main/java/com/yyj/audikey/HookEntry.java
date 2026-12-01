@@ -134,8 +134,18 @@ public class HookEntry implements IXposedHookLoadPackage {
         log("[CMD] 广播接收器已注册 action=" + ACTION_CMD);
         log("[LOG] 外部日志: " + extLogPath());
 
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
-                new Runnable() { @Override public void run() { pushCarDataToWidget(); } }, 1500);
+        // 车况刷新：注入后立即推一次，此后进程存活期间每 15 分钟自驱刷新一次。
+        // 系统 updatePeriodMillis 最短 30 分钟且常被 MIUI 拦截，这里在奥智联进程内自驱更可靠；
+        // 进程被彻底杀掉时定时器自然失效，此时靠下次打开 App 重新注入恢复。
+        final android.os.Handler refreshH =
+                new android.os.Handler(android.os.Looper.getMainLooper());
+        refreshH.postDelayed(new Runnable() {
+            @Override public void run() {
+                pushCarDataToWidget();
+                refreshObdFromNet();
+                refreshH.postDelayed(this, 15 * 60 * 1000L);
+            }
+        }, 1500);
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
                 new Runnable() { @Override public void run() { maybeProbeBle(); } }, 3000);
     }
