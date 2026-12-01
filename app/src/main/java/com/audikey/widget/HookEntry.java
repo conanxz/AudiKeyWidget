@@ -63,8 +63,26 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static final String API_BASE = "https://kds.askdwl.com/";
 
     private static final int FUEL_TANK_L = 58;
-    private static final float FUEL_PER_100KM = 8.8f;
+    private static final float FUEL_PER_100KM = 8.8f; // 出厂默认兜底油耗
+    public static final String ACTION_CONFIG = "com.audikey.widget.CONFIG";
+    private static final String SP_CFG = "audikey_cfg"; // 奥智联进程内保存配置的私有 SP
+    /** 兜底/手填油耗：由设置页通过 CONFIG 广播同步过来，进程重启后从 SP_CFG 读回 */
+    private static volatile float sFuelPer100km = FUEL_PER_100KM;
+    /** false=自动从历史采样反推（手填值仅作兜底）；true=固定用手填值 */
+    private static volatile boolean sFuelModeManual = false;
+    /** 上一轮（加油前那一轮）算出的平均油耗，作为新一轮样本不足时的过渡值 */
+    private static volatile float sLastRoundFuel = 0f;
     private static final String BLE_NAME = "AD6848";
+
+    // ---- 真实油耗估算：从历史 (里程, 油量) 采样反推百公里油耗 ----
+    private static final String SP_FUEL = "audikey_fuel_samples";
+    private static final String KEY_FUEL_SAMPLES = "samples";
+    private static final int MAX_FUEL_SAMPLES = 300;  // 采样条数上限（主要靠时间窗口控制）
+    private static final int FUEL_WINDOW_DAYS = 14;   // 时间窗口：拉长到两周，覆盖工作日短途+周末长途
+    private static final int MIN_DELTA_KM = 1;        // 里程增量小于此值视为原地/加油，跳过
+    private static final int REFUEL_MIN_L = 2;        // 油量上涨≥此值判定为加油（整数油量，避传感器抖动）
+    private static final float FUEL_MIN = 3.0f;       // 平均油耗合理性下限 L/100km
+    private static final float FUEL_MAX = 25.0f;      // 平均油耗合理性上限 L/100km
 
     private static ClassLoader sCl;
     private static boolean sReceiverRegistered = false;
@@ -110,10 +128,34 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     private void registerCmdReceiver(Context ctx) {
         if (sReceiverRegistered) return;
+        sAppCtx = ctx;
+        // 进程重启后从奥智联私有 SP 读回用户设置的油耗与模式
+        try {
+            android.content.SharedPreferences cfg =
+                    ctx.getSharedPreferences(SP_CFG, Context.MODE_PRIVATE);
+            float saved = cfg.getFloat("fuel", FUEL_PER_100KM);
+            if (saved > 0 && saved <= 40) sFuelPer100km = saved;
+            sFuelModeManual = "manual".equals(cfg.getString("fuel_mode", "auto"));
+            float lr = cfg.getFloat("last_round_fuel", 0f);
+            if (lr >= FUEL_MIN && lr <= FUEL_MAX) sLastRoundFuel = lr;
+        } catch (Throwable ignored) { }
+
         BroadcastReceiver receiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context c, Intent i) {
+                String action = i.getAction();
+                // 设置页同步过来的配置：油耗 + 模式
+                if (ACTION_CONFIG.equals(action)) {
+                    String fuel = i.getStringExtra("fuel");
+                    String mode = i.getStringExtra("mode");
+                    applyFuelConfig(c, fuel, mode);
+                    return;
+                }
                 final String cmd = i.getStringExtra("cmd");
+                // 每次交互都带上当前油耗/模式，作为广播丢失时的兜底同步
+                String fuel = i.getStringExtra("fuel");
+                String mode = i.getStringExtra("mode");
+                if (fuel != null) applyFuelConfig(c, fuel, mode);
                 log("[CMD] ◀ 收到小部件指令: " + cmd);
                 new Thread(new Runnable() {
                     @Override public void run() {
@@ -124,14 +166,15 @@ public class HookEntry implements IXposedHookLoadPackage {
             }
         };
         IntentFilter filter = new IntentFilter(ACTION_CMD);
+        filter.addAction(ACTION_CONFIG);
         try {
             ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
         } catch (Throwable t) {
             ctx.registerReceiver(receiver, filter);
         }
         sReceiverRegistered = true;
-        sAppCtx = ctx;
-        log("[CMD] 广播接收器已注册 action=" + ACTION_CMD);
+        log("[CMD] 广播接收器已注册 action=" + ACTION_CMD + " / " + ACTION_CONFIG
+                + " 当前兜底油耗=" + sFuelPer100km);
         log("[LOG] 外部日志: " + extLogPath());
 
         // 车况刷新：注入后立即推一次，此后进程存活期间每 15 分钟自驱刷新一次。
@@ -148,6 +191,34 @@ public class HookEntry implements IXposedHookLoadPackage {
         }, 1500);
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
                 new Runnable() { @Override public void run() { maybeProbeBle(); } }, 3000);
+    }
+
+    /** 应用设置页同步来的油耗与模式，持久化到奥智联私有 SP */
+    private void applyFuelConfig(Context c, String fuel, String mode) {
+        try {
+            android.content.SharedPreferences cfg = c.getSharedPreferences(SP_CFG, Context.MODE_PRIVATE);
+            android.content.SharedPreferences.Editor ed = cfg.edit();
+            boolean changed = false;
+            if (fuel != null) {
+                float f = Float.parseFloat(fuel.trim());
+                if (f > 0 && f <= 40 && Math.abs(f - sFuelPer100km) >= 0.01f) {
+                    sFuelPer100km = f;
+                    ed.putFloat("fuel", f);
+                    changed = true;
+                }
+            }
+            if (mode != null) {
+                boolean manual = "manual".equals(mode);
+                if (manual != sFuelModeManual) {
+                    sFuelModeManual = manual;
+                    changed = true;
+                }
+                ed.putString("fuel_mode", manual ? "manual" : "auto");
+            }
+            if (changed) ed.apply();
+            log("[CFG] 油耗=" + String.format(java.util.Locale.US, "%.1f", sFuelPer100km)
+                    + " L/100km 模式=" + (sFuelModeManual ? "手填固定" : "自动反推"));
+        } catch (Throwable ignored) { }
     }
 
     // ==================== 指令 ====================
@@ -245,6 +316,24 @@ public class HookEntry implements IXposedHookLoadPackage {
             c.hint = "寻车";
             c.btCmd = "NjkwMTAw";                 // Base64("690100")
             c.netDictJson = "{\"search_status\":0}";
+        } else if ("stop".equals(cmd)) {
+            // 熄火：报文表 65020000，未在车边实测；蓝牙发明文，网络兜底未经确认
+            c.label = "熄火"; c.netCmd = "CMD_ENGINE"; c.cmdType = 101; c.safeType = 0;
+            c.hint = "熄火";
+            c.btCmd = "NjUwMjAwMDA=";             // Base64("65020000")
+            c.netDictJson = "{\"flag\":0}";
+        } else if ("ac_on".equals(cmd)) {
+            // 开空调：报文表 660101，未实测
+            c.label = "开空调"; c.netCmd = "CMD_AC"; c.cmdType = 102; c.safeType = 0;
+            c.hint = "开空调";
+            c.btCmd = "NjYwMTAx";                 // Base64("660101")
+            c.netDictJson = "{\"flag\":1}";
+        } else if ("ac_off".equals(cmd)) {
+            // 关空调：报文表 660100，未实测
+            c.label = "关空调"; c.netCmd = "CMD_AC"; c.cmdType = 102; c.safeType = 0;
+            c.hint = "关空调";
+            c.btCmd = "NjYwMTAw";                 // Base64("660100")
+            c.netDictJson = "{\"flag\":0}";
         } else {
             return null;
         }
@@ -807,6 +896,121 @@ public class HookEntry implements IXposedHookLoadPackage {
     }
 
     /**
+     * 记录一次 (总里程, 剩余油量, 时间) 采样，并从历史样本反推真实百公里油耗。
+     *
+     * 核心算法（总量法，非"每段油耗再平均"）：
+     *   油耗 = 累计耗油 ÷ 累计里程 × 100。
+     *   这样长距离行驶因为耗油多而自然占大头，短途冷启动的高油耗被摊薄——
+     *   避免"最近全是3公里短途→算成15L、周末长途又被近期加权忽略"的畸形。
+     *
+     * 防脏数据：
+     *  - 时间窗口 FUEL_WINDOW_DAYS（默认14天）：拉长到两周，覆盖工作日短途+周末长途；
+     *  - 车没动（里程油量都没变）的重复刷新不新增样本；
+     *  - 里程倒退（换车/数据重置）清空历史；
+     *  - 加油（油量上升）段自动排除；
+     *  - 单段里程<1km（原地/加油）跳过；
+     *  - 累计里程太少或平均油耗超出合理区间时回退手填值，保证续航永远有数。
+     * @return 估算的真实百公里油耗 L/100km
+     */
+    private static synchronized float sampleAndEstimateFuel(Context ctx, int fuelI, int mileI) {
+        // 手填模式：始终用用户值。自动模式：新一轮开头样本不足时用上一轮真实油耗过渡，
+        // 连上一轮都没有（首次安装）才回退用户设置值。
+        float userFallback = sFuelPer100km;
+        float fallback = (!sFuelModeManual && sLastRoundFuel > 0f) ? sLastRoundFuel : userFallback;
+        if (ctx == null || fuelI <= 0 || mileI <= 0) return fallback;
+
+        android.content.SharedPreferences sp =
+                ctx.getSharedPreferences(SP_FUEL, Context.MODE_PRIVATE);
+        String raw = sp.getString(KEY_FUEL_SAMPLES, "");
+        java.util.ArrayList<int[]> samples = new java.util.ArrayList<>();
+        long nowMs = System.currentTimeMillis();
+        long windowMs = FUEL_WINDOW_DAYS * 24L * 3600L * 1000L;
+        if (raw != null && !raw.isEmpty()) {
+            for (String seg : raw.split(",")) {
+                String[] p = seg.split(":");
+                if (p.length < 2) continue;
+                try {
+                    int m = Integer.parseInt(p[0]);
+                    int f = Integer.parseInt(p[1]);
+                    long t = p.length >= 3 ? Long.parseLong(p[2]) : 0L;
+                    if (m <= 0 || f <= 0) continue;
+                    // 超出时间窗口的老样本丢弃；无时间戳的旧格式数据保留兼容
+                    if (t > 0 && nowMs - t > windowMs) continue;
+                    samples.add(new int[]{m, f, (int) (t / 1000L)});
+                } catch (Throwable ignored) { }
+            }
+        }
+
+        int[] last = samples.isEmpty() ? null : samples.get(samples.size() - 1);
+
+        // ① 加油检测：油量比上次采样上涨超过阈值 → 判定为加油事件。
+        //    这一跳不计入油耗（中间加了油，里程/油量组合算不出真实消耗），整轮清空，
+        //    把加油后的油量作为新一轮的唯一起点。同时把加油前这一轮算出的真实油耗
+        //    存为 sLastRoundFuel，供新一轮开头样本不足时过渡显示。
+        if (last != null && fuelI >= last[1] + REFUEL_MIN_L) {
+            float prevRound = estimateFuelFrom(samples, 0f);
+            boolean prevOk = prevRound >= FUEL_MIN && prevRound <= FUEL_MAX;
+            if (prevOk) {
+                sLastRoundFuel = prevRound;
+                try {
+                    ctx.getSharedPreferences(SP_CFG, Context.MODE_PRIVATE).edit()
+                            .putFloat("last_round_fuel", prevRound).apply();
+                } catch (Throwable ignored) { }
+                log("[FUEL] 检测到加油(油量 " + last[1] + "→" + fuelI + "L)，上一轮油耗="
+                        + String.format(java.util.Locale.US, "%.1f", prevRound) + "L，开启新一轮");
+            }
+            samples.clear();
+            samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
+            persistSamples(sp, samples);
+            // 新一轮仅一个点算不出油耗：显示刚结束那一轮的真实值（有）或过渡值（无）
+            return prevOk ? prevRound : fallback;
+        }
+
+        // ② 车没动：里程和油量都没变，不堆积样本，直接用现有历史算
+        if (last != null && last[0] == mileI && last[1] == fuelI) {
+            return estimateFuelFrom(samples, fallback);
+        }
+        // ③ 里程倒退：视为数据重置/换车，清空历史
+        if (last != null && mileI < last[0]) samples.clear();
+        samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
+        while (samples.size() > MAX_FUEL_SAMPLES) samples.remove(0);
+        persistSamples(sp, samples);
+        return estimateFuelFrom(samples, fallback);
+    }
+
+    /** 把采样序列持久化到奥智联私有 SP：mile:oil:ts（毫秒） */
+    private static void persistSamples(android.content.SharedPreferences sp,
+                                       java.util.List<int[]> samples) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < samples.size(); i++) {
+            if (i > 0) sb.append(',');
+            int[] a = samples.get(i);
+            sb.append(a[0]).append(':').append(a[1]).append(':').append(a[2] * 1000L);
+        }
+        sp.edit().putString(KEY_FUEL_SAMPLES, sb.toString()).apply();
+    }
+
+    /** 总量法：Σ有效耗油 ÷ Σ有效里程 ×100。短途与长途按真实耗油加权，不被"段数"稀释。 */
+    private static float estimateFuelFrom(java.util.List<int[]> s, float fallback) {
+        if (s == null || s.size() < 2) return fallback;
+        float totalOil = 0f, totalKm = 0f;
+        for (int i = 1; i < s.size(); i++) {
+            int[] prev = s.get(i - 1);
+            int[] cur = s.get(i);
+            int dm = cur[0] - prev[0];   // 里程增量
+            int df = prev[1] - cur[1];   // 油量减少量（负=加油）
+            if (dm < MIN_DELTA_KM || df <= 0) continue; // 原地/加油段跳过
+            totalOil += df;
+            totalKm += dm;
+        }
+        // 累计里程太少，样本不足为凭，回退手填值
+        if (totalKm < 20f) return fallback;
+        float avg = totalOil * 100f / totalKm;
+        if (avg < FUEL_MIN || avg > FUEL_MAX) return fallback; // 异常值防护
+        return avg;
+    }
+
+    /**
      * 字段实测：carLocation=总里程；realTimeOilLevel=升；enduranceMileage 恒 0；温度单位 0.1℃
      */
     private void pushCarData(JSONObject d) {
@@ -821,9 +1025,20 @@ public class HookEntry implements IXposedHookLoadPackage {
             int fuelPct = fuelI > 0 ? Math.min(100, Math.round(fuelI * 100f / FUEL_TANK_L)) : 0;
 
             int rangeI = d.optInt("enduranceMileage", 0);
+            float autoFuel = sampleAndEstimateFuel(ctx, fuelI, mileI); // 自动反推值（供查看）
+            // 手填模式固定用用户值算续航；自动模式用反推值
+            float effectiveFuel = sFuelModeManual ? sFuelPer100km : autoFuel;
             int rangeEst = rangeI > 0 ? rangeI
-                    : (fuelI > 0 ? Math.round(fuelI * 100f / FUEL_PER_100KM) : 0);
+                    : (fuelI > 0 ? Math.round(fuelI * 100f / effectiveFuel) : 0);
             String range = rangeEst > 0 ? String.valueOf(rangeEst) : "--";
+            String fuelAuto = String.format(java.util.Locale.US, "%.1f", autoFuel);
+            // 采样历史原始串，推给桌面进程供设置页核对
+            String fuelSamples = "";
+            try {
+                fuelSamples = ctx.getSharedPreferences(SP_FUEL, Context.MODE_PRIVATE)
+                        .getString(KEY_FUEL_SAMPLES, "");
+            } catch (Throwable ignored) { }
+            if (fuelSamples == null) fuelSamples = "";
 
             String tempOut = fmtTemp(d.optInt("outsideTemperature", 0));
             // 车内温度熄火时原生层恒为 0（App 自己也置空）；第二行改用电瓶电压。
@@ -844,10 +1059,16 @@ public class HookEntry implements IXposedHookLoadPackage {
             data.putExtra("mileage", mileage);
             data.putExtra("time", time);
             data.putExtra("online", online);
+            data.putExtra("fuelAuto", fuelAuto);
+            data.putExtra("fuelSamples", fuelSamples);
+            data.putExtra("fuelMode", sFuelModeManual ? "manual" : "auto");
             data.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             ctx.sendBroadcast(data);
-            log("[DATA] 推送 续航=" + range + " 油量=" + fuel + "L(" + fuelPct + "%) 外温=" + tempOut
-                    + " 电瓶=" + tempIn + " 里程=" + mileage + " 在线=" + online);
+            log("[DATA] 推送 续航=" + range + " 油量=" + fuel + "L(" + fuelPct + "%) 自动油耗="
+                    + fuelAuto + " 生效=" + String.format(java.util.Locale.US, "%.1f", effectiveFuel)
+                    + "(" + (sFuelModeManual ? "手填" : "自动") + ") 采样数="
+                    + (fuelSamples.isEmpty() ? 0 : fuelSamples.split(",").length)
+                    + " 外温=" + tempOut + " 电瓶=" + tempIn + " 里程=" + mileage + " 在线=" + online);
         } catch (Throwable t) {
             log("[DATA] 推送失败: " + causeOf(t));
         }
