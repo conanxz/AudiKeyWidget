@@ -88,6 +88,8 @@ public class SettingsActivity extends Activity {
         rp.topMargin = dp(4);
         refreshData.setLayoutParams(rp);
         refreshData.setOnClickListener(v -> {
+            // 无界面唤醒奥智联进程后再请求，进程没启动也能刷新
+            WakeUtil.ensureAudiAlive(this);
             Intent i = new Intent("com.audikey.widget.CMD");
             i.setPackage("com.kdwl.audi");
             i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
@@ -95,7 +97,7 @@ public class SettingsActivity extends Activity {
             i.putExtra("fuel", fuelText());
             i.putExtra("mode", modeKey());
             sendBroadcast(i);
-            Toast.makeText(this, "已请求刷新（需奥智联进程存活）", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "已请求刷新，稍候查看小部件", Toast.LENGTH_SHORT).show();
         });
         root.addView(refreshData);
         updateFuelInfo();
