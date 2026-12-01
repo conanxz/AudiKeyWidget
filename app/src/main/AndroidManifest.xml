@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Android 11+ 包可见性：不声明这个，查不到奥智联的启动 Activity -->
+    <queries>
+        <package android:name="com.kdwl.audi" />
+    </queries>
+
+    <application android:label="奥智联车控"
+        android:icon="@drawable/ic_launcher">
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="奥智联桌面部件与一键控车" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="82" />
+
+        <!-- 桌面小部件：4×2 完整版 -->
+        <receiver
+            android:name=".CarWidgetProvider"
+            android:exported="true"
+            android:label="奥智联车控 4×2 浅色">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.yyj.audikey.DATA" />
+                <action android:name="com.yyj.audikey.STATUS" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_4x2_info" />
+        </receiver>
+
+        <!-- 桌面小部件：2×2 紧凑版（浅色） -->
+        <receiver
+            android:name=".CarWidgetSmallProvider"
+            android:exported="true"
+            android:label="奥智联车控 2×2 浅色">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.yyj.audikey.DATA" />
+                <action android:name="com.yyj.audikey.STATUS" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_2x2_info" />
+        </receiver>
+
+        <!-- 桌面小部件：4×2 深色版 -->
+        <receiver
+            android:name=".CarWidgetDarkProvider"
+            android:exported="true"
+            android:label="奥智联车控 4×2 深色">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.yyj.audikey.DATA" />
+                <action android:name="com.yyj.audikey.STATUS" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_4x2_dark_info" />
+        </receiver>
+
+        <!-- 桌面小部件：2×2 深色版 -->
+        <receiver
+            android:name=".CarWidgetSmallDarkProvider"
+            android:exported="true"
+            android:label="奥智联车控 2×2 深色">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.yyj.audikey.DATA" />
+                <action android:name="com.yyj.audikey.STATUS" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_2x2_dark_info" />
+        </receiver>
+
+    </application>
+
+</manifest>
