@@ -39,9 +39,11 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
             if (cmd == null) return;
             final long clickAt = System.currentTimeMillis();
             final Context app = context.getApplicationContext();
+            final boolean isRefresh = "data".equals(cmd);
             context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
-                    .putString("status", labelOf(cmd) + " 发送中")
+                    .putString("status", isRefresh ? "刷新中" : labelOf(cmd) + " 发送中")
                     .putLong("status_at", 0L)
+                    .putString("status_kind", isRefresh ? "refresh" : "cmd")
                     .apply();
             refreshAll(context);
             try {
@@ -55,7 +57,10 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
                 @Override public void run() {
                     SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
                     if (s.getLong("status_at", 0L) < clickAt) {
-                        s.edit().putString("status", "无响应").apply();
+                        SharedPreferences.Editor se = s.edit()
+                                .putString("status", isRefresh ? "刷新失败" : "无响应");
+                        if (!isRefresh) se.putString("status_kind", "");
+                        se.apply();
                         refreshAll(app);
                     }
                 }
@@ -65,8 +70,8 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
 
         if (CarWidgetProvider.ACTION_DATA.equals(action)) {
             // 两个部件都写一遍，保证只装了 2×2 时数据也能落地
-            SharedPreferences.Editor e =
-                    context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit();
+            SharedPreferences sp = context.getSharedPreferences(SP, Context.MODE_PRIVATE);
+            SharedPreferences.Editor e = sp.edit();
             e.putString("range", intent.getStringExtra("range"));
             e.putString("fuel", intent.getStringExtra("fuel"));
             e.putString("fuelPct", intent.getStringExtra("fuelPct"));
@@ -76,6 +81,10 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
             e.putString("time", intent.getStringExtra("time"));
             int online = intent.getIntExtra("online", -1);
             if (online >= 0) e.putInt("online", online);
+            if ("refresh".equals(sp.getString("status_kind", ""))) {
+                e.putString("status", "");
+                e.putString("status_kind", "");
+            }
             e.apply();
             refreshAll(context);
         } else if (CarWidgetProvider.ACTION_STATUS.equals(action)) {
@@ -83,6 +92,7 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
             context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
                     .putString("status", st == null ? "" : st)
                     .putLong("status_at", System.currentTimeMillis())
+                    .putString("status_kind", "")
                     .apply();
             refreshAll(context);
             if (sClearStatus != null) H.removeCallbacks(sClearStatus);
@@ -132,6 +142,8 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
         int online = sp.getInt("online", 1);
         v.setImageViewResource(R.id.widget_online_s, getOnlineDotRes(online == 1));
 
+        // 点时间徽章 = 主动刷新一次车况（进程存活时有效）
+        v.setOnClickPendingIntent(R.id.widget_time_s, cmdIntent(context, "data"));
         v.setOnClickPendingIntent(R.id.btn_unlock_s, cmdIntent(context, "unlock"));
         v.setOnClickPendingIntent(R.id.btn_lock_s, cmdIntent(context, "lock"));
         return v;
