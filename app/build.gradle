@@ -1,0 +1,32 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.yyj.audikey'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.yyj.audikey'
+        minSdk 28
+        targetSdk 35
+        versionCode 29
+        versionName '5.2'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    // Xposed API 只在编译时需要，运行时由 LSPosed 提供，不打包进 APK
+    compileOnly files('libs_xposed.jar')
+}
