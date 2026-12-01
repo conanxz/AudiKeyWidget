@@ -1,0 +1,1103 @@
+package com.yyj.audikey;
+
+import android.app.Application;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static de.robv.android.xposed.XposedHelpers.findClass;
+
+/**
+ * LSPosed 模块入口 —— 奥智联(com.kdwl.audi) 控车增强。
+ *
+ * v4.0：蓝牙是基础通道（官方本来就支持纯蓝牙控车，不依赖网络），网络只是 VIP 远程通道。
+ *       所以蓝牙必须能真正发出去，不能靠网络兜底混过去。
+ *
+ * 决策链（一次只发一条指令）：
+ *   ① 查蓝牙状态：连着 → 蓝牙发
+ *   ② 没连 → 模块自己用 machineId + secret 直连（最多 2.8s，状态显示"连接蓝牙中"）
+ *   ③ 连上 → 蓝牙发；连不上 → 有网络走网络，没网络直接报失败（不干等超时）
+ *   ④ 蓝牙报文有 4 种可能写法，发失败会自动换下一种重试（最多 4 次），成功的那次记下来
+ *      长期用；回执 code=3901/3103（根本没连上）才补发网络，其余错误只报告不重发网络
+ *
+ * 报文写法依据官方 App 实测抓到的 Map（11:05:40）：
+ *   {btCmd=610100 明文, netDict={"flag":0} 字符串, verifyPwd=true, cmdType=97, 无 nextCmd}
+ *   原生 KDUniManagersUtil.sendCommand 里会把 btCmd 丢给 SdkCmdConfig.getDecryptData 做比对，
+ *   但真正下发用的是 map 原值；字段类型不对会抛 InvocationTargetException（v3.x 踩过）。
+ *
+ * 日志落盘：/data/data/com.kdwl.audi/files/audikey.log
+ *          /sdcard/Android/data/com.kdwl.audi/files/audikey.log（无需 root，adb 直接取）
+ */
+public class HookEntry implements IXposedHookLoadPackage {
+
+    public static final String TAG = "AudiKey";
+    private static final String PKG = "com.kdwl.audi";
+    public static final String ACTION_CMD = "com.yyj.audikey.CMD";
+    public static final String ACTION_STATUS = "com.yyj.audikey.STATUS";
+
+    private static final String LOG_DIR = "/data/data/com.kdwl.audi/files";
+    private static final String LOG_FILE = LOG_DIR + "/audikey.log";
+    private static final String LOG_NAME = "audikey.log";
+
+    private static final String API_BASE = "https://kds.askdwl.com/";
+
+    private static final int FUEL_TANK_L = 58;
+    private static final float FUEL_PER_100KM = 8.8f;
+    private static final String BLE_NAME = "AD6848";
+
+    private static ClassLoader sCl;
+    private static boolean sReceiverRegistered = false;
+    private static Context sAppCtx;
+    private static volatile boolean sBleConnected = false;
+
+    /** 报文写法：0=官方写法（明文 btCmd + netDict 字符串 + verifyPwd=true + 无 nextCmd），车边实测锁车/寻车/解锁全成功 */
+    private static volatile int sVariant = 0;
+    private static final AtomicBoolean sProbing = new AtomicBoolean(false);
+    private static volatile long sProbeFailUntil = 0L;
+    /** 正在执行用户指令，避免探针和指令抢同一条 BLE 链路 */
+    private static final AtomicBoolean sBusy = new AtomicBoolean(false);
+
+    @Override
+    public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lp) {
+        if (!PKG.equals(lp.packageName)) return;
+        sCl = lp.classLoader;
+
+        log("========== 模块注入奥智联进程 (v4.0) 进程=" + lp.processName + " 目标蓝牙=" + BLE_NAME + " ==========");
+
+        if (PKG.equals(lp.processName)) {
+            try { hookAppOnCreate(lp); } catch (Throwable t) { log("hookAppOnCreate 失败: " + t); }
+        }
+        try { hookNativeSendCmd(lp); } catch (Throwable t) { log("hookNativeSendCmd 失败: " + t); }
+        try { hookBleLinkMethods(lp); } catch (Throwable t) { log("hookBleLinkMethods 失败: " + t); }
+        try { hookSendPipeline(lp); } catch (Throwable t) { log("hookSendPipeline 失败: " + t); }
+    }
+
+    // ==================== 广播触发 ====================
+
+    private void hookAppOnCreate(final XC_LoadPackage.LoadPackageParam lp) {
+        XposedBridge.hookAllMethods(Application.class, "onCreate", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                try {
+                    Context ctx = (Context) p.thisObject;
+                    registerCmdReceiver(ctx);
+                } catch (Throwable t) { log("registerCmdReceiver 失败: " + t); }
+            }
+        });
+        log("hook 成功: Application.onCreate");
+    }
+
+    private void registerCmdReceiver(Context ctx) {
+        if (sReceiverRegistered) return;
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent i) {
+                final String cmd = i.getStringExtra("cmd");
+                log("[CMD] ◀ 收到小部件指令: " + cmd);
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        try { handleCmd(cmd); }
+                        catch (Throwable t) { log("[CMD] 执行失败: " + causeOf(t)); }
+                    }
+                }, "audikey-cmd").start();
+            }
+        };
+        IntentFilter filter = new IntentFilter(ACTION_CMD);
+        try {
+            ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+        } catch (Throwable t) {
+            ctx.registerReceiver(receiver, filter);
+        }
+        sReceiverRegistered = true;
+        sAppCtx = ctx;
+        log("[CMD] 广播接收器已注册 action=" + ACTION_CMD);
+        log("[LOG] 外部日志: " + extLogPath());
+
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                new Runnable() { @Override public void run() { pushCarDataToWidget(); } }, 1500);
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                new Runnable() { @Override public void run() { maybeProbeBle(); } }, 3000);
+    }
+
+    // ==================== 指令 ====================
+
+    private static class Cmd {
+        String tag;
+        String label;
+        String hint;
+        String btCmd;        // Base64
+        String netCmd;
+        String netDictJson;
+        int cmdType;
+        int safeType;
+    }
+
+    private void handleCmd(String cmd) throws Throwable {
+        if (cmd == null) { log("[CMD] cmd 为空"); return; }
+
+        if ("clearlog".equals(cmd)) { clearLog(); return; }
+        if ("bletest".equals(cmd)) { bleTest(); return; }
+        if ("probe".equals(cmd)) { probeFormats(); return; }
+        if ("data".equals(cmd)) {
+            pushCarDataToWidget();
+            refreshObdFromNet();
+            return;
+        }
+
+        final Cmd c = buildCmd(cmd);
+        if (c == null) { log("[CMD] 未知指令: " + cmd); notifyStatus("未知指令"); return; }
+
+        final long t0 = System.currentTimeMillis();
+        boolean ble = isBleConnected();
+        log("[CH] 指令=" + c.label + "(" + cmd + ") 蓝牙连接=" + ble
+                + " btCmd=" + c.btCmd + " netCmd=" + c.netCmd);
+
+        if (!ble) {
+            notifyStatus(c.label + "·连接蓝牙中");
+            String[] cred = readCreds();
+            // 没网时蓝牙是唯一出路，多等一会儿；有网就快点失败转网络
+            long wait = networkAvailable() ? 2500 : 5000;
+            if (cred[1] != null && cred[2] != null) {
+                ble = connectBle(cred[0], cred[1], cred[2], wait);
+            } else {
+                log("[CH] 缺 machineId/secret，无法主动连蓝牙");
+            }
+            log("[CH] 主动连蓝牙 → " + (ble ? "成功" : "失败"));
+        }
+
+        if (ble) {
+            sBusy.set(true);
+            notifyStatus(c.label + "·蓝牙 发送中");
+            mainPost(new Runnable() {
+                @Override public void run() { sendBle(c, t0, true, realOrder(), 0); }
+            });
+            return;
+        }
+
+        if (c.netCmd == null || c.netCmd.length() == 0) {
+            notifyStatus(c.label + "·网络 拉取中");
+            refreshObdFromNet();
+            return;
+        }
+        if (!networkAvailable()) {
+            log("[CH] ✗ 蓝牙连不上且当前无网络，指令放弃");
+            notifyStatus(c.label + "·失败 无网无蓝牙");
+            return;
+        }
+        notifyStatus(c.label + "·网络 发送中");
+        sendNet(c);
+    }
+
+    private Cmd buildCmd(String cmd) throws Throwable {
+        Cmd c = new Cmd();
+        c.tag = cmd;
+        Class<?> cfgCls = findClass("com.kdwl.ble_plugin.utils.cmdencrypt.SdkCmdConfig", sCl);
+        Object cfg = cfgCls.getDeclaredConstructor().newInstance();
+
+        if ("unlock".equals(cmd)) {
+            c.label = "解锁"; c.netCmd = "CMD_LOCK"; c.cmdType = 97; c.safeType = 1;
+            c.hint = "拉动车门时请注意侧面车距，防止车门刮伤";
+            c.btCmd = beanBtCmd(cfgCls, cfg, "getLock", true);
+            c.netDictJson = "{\"flag\":0}";
+        } else if ("lock".equals(cmd)) {
+            c.label = "锁车"; c.netCmd = "CMD_LOCK"; c.cmdType = 97; c.safeType = 1;
+            c.hint = "锁车";
+            c.btCmd = beanBtCmd(cfgCls, cfg, "getLock", false);
+            c.netDictJson = "{\"flag\":1}";
+        } else if ("obd".equals(cmd)) {
+            c.label = "车况"; c.netCmd = ""; c.cmdType = 65; c.safeType = 0;
+            c.hint = "车况";
+            c.btCmd = beanBtCmd(cfgCls, cfg, "getCarOBD", null);
+            c.netDictJson = "{}";
+        } else if ("search".equals(cmd)) {
+            c.label = "寻车"; c.netCmd = "CMD_SEARCHCAR"; c.cmdType = 105; c.safeType = 0;
+            c.hint = "寻车";
+            c.btCmd = "NjkwMTAw";                 // Base64("690100")
+            c.netDictJson = "{\"search_status\":0}";
+        } else {
+            return null;
+        }
+        return c;
+    }
+
+    /** 拿 SdkCmdConfig.getXxx 的 EncryptionDataBean.btCmd（Base64） */
+    private String beanBtCmd(Class<?> cfgCls, Object cfg, String method, Boolean boolArg) throws Throwable {
+        Method m;
+        Object bean;
+        if (boolArg != null) {
+            m = cfgCls.getDeclaredMethod(method, boolean.class);
+            m.setAccessible(true);
+            bean = m.invoke(cfg, boolArg);
+        } else {
+            m = cfgCls.getDeclaredMethod(method);
+            m.setAccessible(true);
+            bean = m.invoke(cfg);
+        }
+        if (bean == null) return null;
+        Method g = bean.getClass().getMethod("getBtCmd");
+        Object val = g.invoke(bean);
+        if (val == null) return null;
+        String s = String.valueOf(val).replace("\n", "").replace("\r", "").trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    // ==================== 通道 1：蓝牙 ====================
+
+    private static final long BLE_WATCHDOG_MS = 3500;
+    private static final long BLE_RETRY_GAP_MS = 600;
+
+    /**
+     * 报文写法（按官方 App 实测顺序）：
+     *   0 = btCmd 明文 + netDict 字符串 + verifyPwd=true   ← App 原样，默认
+     *   1 = btCmd 明文 + netDict 字符串 + verifyPwd=false
+     *   2 = btCmd Base64 + netDict 字符串 + verifyPwd=false
+     *   3 = btCmd Base64 + netDict Map + nextCmd（v3.0 旧写法）
+     */
+    private static final int[] ALL_VARIANTS = {0, 1, 2, 3};
+    private static final int[] PROBE_VARIANTS = {0, 2, 3};
+    private static final char[] VARIANT_NAME = {'A', 'B', 'C', 'D'};
+
+    /** 真实指令的尝试顺序：先试已验证过的写法，再依次试其余的 */
+    private static int[] realOrder() {
+        int first = sVariant < 0 ? 0 : sVariant;
+        int[] r = new int[ALL_VARIANTS.length];
+        r[0] = first;
+        int k = 1;
+        for (int v : ALL_VARIANTS) if (v != first) r[k++] = v;
+        return r;
+    }
+
+    private HashMap<String, Object> buildBleMap(Cmd c, int variant) {
+        HashMap<String, Object> m = new HashMap<>();
+        m.put("name", c.label);
+        m.put("hint", c.hint == null ? c.label : c.hint);
+        m.put("safeType", c.safeType);
+        m.put("showTost", 1);
+        m.put("loading", false);
+        m.put("cmdType", c.cmdType);
+        m.put("btCmd", variant <= 1 ? plainText(c.btCmd) : c.btCmd);
+        m.put("netCmd", c.netCmd == null ? "" : c.netCmd);
+        if (variant == 3) {
+            m.put("netDict", netDictOf(c.netDictJson));
+            m.put("nextCmd", null);
+            m.put("verifyPwd", false);
+        } else {
+            m.put("netDict", c.netDictJson == null ? "{}" : c.netDictJson);
+            m.put("verifyPwd", variant == 0);
+        }
+        return m;
+    }
+
+    /** Base64 蓝牙码 → 明文字面值（App 实测传的是 "610100" 这种） */
+    private static String plainText(String base64) {
+        try {
+            if (base64 == null) return null;
+            byte[] b = android.util.Base64.decode(base64, android.util.Base64.NO_WRAP);
+            return new String(b, java.nio.charset.StandardCharsets.UTF_8).trim();
+        } catch (Throwable t) {
+            return base64;
+        }
+    }
+
+    /**
+     * 发一次蓝牙指令。失败会按 variants 顺序换写法重试，只发一条真正生效的指令。
+     */
+    private void sendBle(final Cmd c, final long t0, final boolean netFallback,
+                         final int[] variants, final int idx) {
+        if (idx >= variants.length) {
+            sBusy.set(false);
+            notifyStatus(c.label + "·蓝牙 全部写法失败");
+            return;
+        }
+        final int variant = variants[idx];
+        final boolean last = idx == variants.length - 1;
+
+        try {
+            Class<?> mgrCls = findClass("com.kdwl.ble_plugin.KDManager", sCl);
+            Class<?> cbCls = findClass("com.kdwl.ble_plugin.callback.IKDBleCallBack", sCl);
+            final HashMap<String, Object> map = buildBleMap(c, variant);
+            final AtomicBoolean finished = new AtomicBoolean(false);
+
+            Object cb = java.lang.reflect.Proxy.newProxyInstance(
+                    sCl, new Class<?>[]{cbCls},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method m, Object[] args) {
+                            boolean ok = "onSuccess".equals(m.getName());
+                            int code = 0;
+                            String detail = "";
+                            if (args != null && args.length > 0 && args[0] instanceof Map) {
+                                Map<?, ?> rm = (Map<?, ?>) args[0];
+                                Object cd = rm.get("code");
+                                if (cd != null) { code = parseIntSafe(cd); detail = "code=" + code; }
+                                Object msg = rm.get("message");
+                                if (msg != null && String.valueOf(msg).length() > 0) {
+                                    detail += (detail.isEmpty() ? "" : " ") + msg;
+                                }
+                            }
+                            long dt = System.currentTimeMillis() - t0;
+                            log("[BLE " + c.tag + "/" + VARIANT_NAME[variant] + "] ◀ " + m.getName()
+                                    + " " + detail + " 累计=" + dt + "ms");
+
+                            if (!finished.compareAndSet(false, true)) return null;
+
+                            if (ok) {
+                                sBleConnected = true;
+                                if (sVariant != variant) {
+                                    sVariant = variant;
+                                }
+                                log("[BLE " + c.tag + "] ★ 写法" + VARIANT_NAME[variant] + " 成功，累计=" + (System.currentTimeMillis() - t0) + "ms");
+                                sBusy.set(false);
+                                notifyStatus(shorten(c.label + "·蓝牙 成功 " + (dt / 1000.0) + "s", 24));
+                                if ("obd".equals(c.tag)) {
+                                    new android.os.Handler(android.os.Looper.getMainLooper())
+                                            .postDelayed(new Runnable() {
+                                                @Override public void run() { pushCarDataToWidget(); }
+                                            }, 800);
+                                }
+                                return null;
+                            }
+
+                            // 3901/3103：链接根本没建立，指令没出去 → 网络补发，不再换写法
+                            boolean canNet = c.netCmd != null && c.netCmd.length() > 0;
+                            if (netFallback && canNet && networkAvailable() && (code == 3901 || code == 3103)) {
+                                sBleConnected = false;
+                                log("[CH] 蓝牙没连上 code=" + code + " → 网络补发");
+                                sBusy.set(false);
+                                notifyStatus(c.label + "·转网络 发送中");
+                                sendNet(c);
+                                return null;
+                            }
+
+                            // 其它失败：可能是写法不对，换下一种
+                            if (!last) {
+                                log("[CH] 写法" + VARIANT_NAME[variant] + " 失败(" + detail
+                                        + ")，换写法" + VARIANT_NAME[variants[idx + 1]] + " 重试");
+                                new android.os.Handler(android.os.Looper.getMainLooper())
+                                        .postDelayed(new Runnable() {
+                                            @Override public void run() {
+                                                sendBle(c, System.currentTimeMillis(), netFallback, variants, idx + 1);
+                                            }
+                                        }, BLE_RETRY_GAP_MS);
+                                return null;
+                            }
+
+                            sBusy.set(false);
+                            notifyStatus(shorten(c.label + "·蓝牙 失败 " + detail, 24));
+                            return null;
+                        }
+                    });
+
+            Method sendCMD = null;
+            for (Method m : mgrCls.getDeclaredMethods()) {
+                if ("sendCMD".equals(m.getName())) { sendCMD = m; break; }
+            }
+            if (sendCMD == null) { sBusy.set(false); notifyStatus("模块异常"); return; }
+            sendCMD.setAccessible(true);
+            log("[BLE " + c.tag + "/" + VARIANT_NAME[variant] + "] ▶ btCmd=" + map.get("btCmd")
+                    + " netDict=" + map.get("netDict") + " verifyPwd=" + map.get("verifyPwd")
+                    + " nextCmd=" + (map.containsKey("nextCmd") ? "有" : "无"));
+            invokeMaybeStatic(mgrCls, sendCMD, new Object[]{map, cb});
+
+            // 看门狗：没回调也算这次失败，换下一种写法
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (finished.compareAndSet(false, true)) {
+                        log("[BLE " + c.tag + "/" + VARIANT_NAME[variant] + "] ✗ "
+                                + BLE_WATCHDOG_MS + "ms 无回调");
+                        if (!last) {
+                            new android.os.Handler(android.os.Looper.getMainLooper())
+                                    .postDelayed(new Runnable() {
+                                        @Override public void run() {
+                                            sendBle(c, System.currentTimeMillis(), netFallback, variants, idx + 1);
+                                        }
+                                    }, BLE_RETRY_GAP_MS);
+                        } else {
+                            sBusy.set(false);
+                            notifyStatus(shorten(c.label + "·蓝牙 无响应", 24));
+                        }
+                    }
+                }
+            }, BLE_WATCHDOG_MS);
+
+        } catch (Throwable t) {
+            log("[BLE " + c.tag + "/" + VARIANT_NAME[variant] + "] 抛异常: " + causeOf(t));
+            if (!last) {
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                    @Override public void run() {
+                        sendBle(c, System.currentTimeMillis(), netFallback, variants, idx + 1);
+                    }
+                }, BLE_RETRY_GAP_MS);
+            } else {
+                if (netFallback && c.netCmd != null && c.netCmd.length() > 0 && networkAvailable()) {
+                    log("[CH] 蓝牙全部写法异常 → 网络补发");
+                    sBusy.set(false);
+                    sendNet(c);
+                } else {
+                    sBusy.set(false);
+                    notifyStatus(c.label + "·蓝牙 异常");
+                }
+            }
+        }
+    }
+
+    /** 把 {"flag":0} 这类 JSON 还原成 Map（只有旧写法 3 用） */
+    private static HashMap<String, Object> netDictOf(String json) {
+        HashMap<String, Object> m = new HashMap<>();
+        if (json == null || json.length() == 0) return m;
+        try {
+            JSONObject o = new JSONObject(json);
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                m.put(k, o.get(k));
+            }
+        } catch (Throwable ignored) { }
+        return m;
+    }
+
+    private boolean isBleConnected() {
+        try {
+            Class<?> cls = findClass("com.kdwl.ble_plugin.KDManager", sCl);
+            Object v = callMaybeStatic(cls, "getConnectStatus", new Class<?>[0], new Object[0]);
+            log("[BLE] getConnectStatus() = " + v);
+            if (v instanceof Boolean) {
+                sBleConnected = (Boolean) v;
+                return sBleConnected;
+            }
+        } catch (Throwable t) {
+            log("[BLE] getConnectStatus 不可用: " + causeOf(t));
+        }
+        return sBleConnected;
+    }
+
+    /** 蓝牙一连上就在后台用只读车况试写法，不碰车门；只跑一次 */
+    private void maybeProbeBle() {
+        if (sVariant >= 0) return;
+        if (System.currentTimeMillis() < sProbeFailUntil) return;
+        if (sBusy.get()) { log("[FMT] 有指令在执行，稍后再试写法"); return; }
+        if (!sProbing.compareAndSet(false, true)) return;
+        if (!isBleConnected()) {
+            sProbing.set(false);
+            log("[FMT] 蓝牙未连，暂不试写法");
+            return;
+        }
+        log("[FMT] 蓝牙已连，开始试写法（只读车况）");
+        try {
+            final Cmd probe = buildCmd("obd");
+            probe.tag = "探针";
+            sendBle(probe, System.currentTimeMillis(), false, PROBE_VARIANTS, 0);
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override public void run() {
+                    sProbing.set(false);
+                    if (sVariant < 0) {
+                        sProbeFailUntil = System.currentTimeMillis() + 10 * 60 * 1000L;
+                        log("[FMT] ✗ 探针没找到可用写法，10 分钟内不再试");
+                        notifyStatus("蓝牙写法待定");
+                    } else {
+                        notifyStatus("蓝牙可用·写法" + VARIANT_NAME[sVariant]);
+                    }
+                }
+            }, 9000);
+        } catch (Throwable t) {
+            sProbing.set(false);
+            log("[FMT] 试写法异常: " + causeOf(t));
+        }
+    }
+
+    private void bleTest() {
+        try {
+            log("[TEST] 系统蓝牙开关=" + bluetoothOn());
+            isBleConnected();
+            String[] cred = readCreds();
+            log("[TEST] machineId=" + cred[1] + " secret长度=" + (cred[2] == null ? 0 : cred[2].length()));
+            if (cred[1] == null || cred[2] == null) { notifyStatus("缺凭据"); return; }
+            boolean ok = connectBle(cred[0], cred[1], cred[2], 8000);
+            notifyStatus(ok ? "蓝牙已连上" : "蓝牙未连上");
+        } catch (Throwable t) {
+            log("[TEST] 异常: " + causeOf(t));
+        }
+    }
+
+    private boolean connectBle(String token, String mid, String secret, long timeoutMs) {
+        if (!bluetoothOn()) { log("[BLE] 手机蓝牙未开，放弃连接"); return false; }
+        CountDownLatch latch = new CountDownLatch(1);
+        final boolean[] ok = {false};
+        try {
+            Class<?> mgr = findClass("com.kdwl.ble_plugin.KDManager", sCl);
+            try { callMaybeStatic(mgr, "configToken", new Class<?>[]{String.class}, new Object[]{token}); }
+            catch (Throwable ignored) { }
+            try { callMaybeStatic(mgr, "configEnvironment", new Class<?>[]{int.class}, new Object[]{2}); }
+            catch (Throwable ignored) { }
+
+            Class<?> cbCls = findClass("com.kdwl.ble_plugin.callback.IKDBleCallBack", sCl);
+            final CountDownLatch l = latch;
+            Object cb = java.lang.reflect.Proxy.newProxyInstance(
+                    sCl, new Class<?>[]{cbCls},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method m, Object[] args) {
+                            String n = m.getName();
+                            if ("onSuccess".equals(n)) { sBleConnected = true; ok[0] = true; l.countDown(); }
+                            else if ("onFailure".equals(n)) { sBleConnected = false; l.countDown(); }
+                            log("[BLE 连接] " + n + (args != null && args.length > 0 ? " " + dumpMap(args[0]) : ""));
+                            return null;
+                        }
+                    });
+
+            Method m = mgr.getDeclaredMethod("contentWithMachineId", String.class, String.class, cbCls);
+            m.setAccessible(true);
+            log("[BLE] ▶ contentWithMachineId(" + mid + ") 上限=" + timeoutMs + "ms");
+            invokeMaybeStatic(mgr, m, new Object[]{mid, secret, cb});
+
+            boolean got = latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            log("[BLE] 连接结果=" + (ok[0] ? "成功" : (got ? "失败" : "超时(后台继续)")));
+            return ok[0];
+        } catch (Throwable t) {
+            log("[BLE] 连接异常: " + causeOf(t));
+            return false;
+        }
+    }
+
+    private boolean networkAvailable() {
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                    sAppCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            android.net.Network n = cm.getActiveNetwork();
+            if (n == null) return false;
+            android.net.NetworkCapabilities cap = cm.getNetworkCapabilities(n);
+            return cap != null && cap.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private boolean bluetoothOn() {
+        try {
+            android.bluetooth.BluetoothManager bm =
+                    (android.bluetooth.BluetoothManager) sAppCtx.getSystemService(Context.BLUETOOTH_SERVICE);
+            return bm != null && bm.getAdapter() != null && bm.getAdapter().isEnabled();
+        } catch (Throwable t) {
+            log("[BLE] 读蓝牙开关失败: " + causeOf(t));
+            return false;
+        }
+    }
+
+    // ==================== 通道 2：网络（VIP 远程） ====================
+
+    private void sendNet(final Cmd c) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                long t0 = System.currentTimeMillis();
+                HttpURLConnection conn = null;
+                try {
+                    String[] cred = readCreds();
+                    String token = cred[0], mid = cred[1];
+                    if (token == null || mid == null) {
+                        log("[NET] 缺 token/machineId");
+                        notifyStatus(c.label + "·网络 失败(未登录)");
+                        return;
+                    }
+                    JSONObject body = new JSONObject();
+                    body.put("command", c.netCmd);
+                    body.put("data", c.netDictJson == null ? "{}" : c.netDictJson);
+                    body.put("machineId", mid);
+
+                    log("[NET " + c.tag + "] ▶ POST " + c.netCmd + " data=" + c.netDictJson);
+                    conn = (HttpURLConnection) new URL(API_BASE + "api/command/sendCommand").openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setDoOutput(true);
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(15000);
+                    conn.setRequestProperty("Content-Type", "application/json;charset=utf-8");
+                    conn.setRequestProperty("Authorization", token);
+                    byte[] b = body.toString().getBytes("UTF-8");
+                    conn.setFixedLengthStreamingMode(b.length);
+                    OutputStream os = conn.getOutputStream();
+                    os.write(b); os.flush(); os.close();
+
+                    int code = conn.getResponseCode();
+                    String resp = readAll(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
+                    log("[NET " + c.tag + "] ◀ HTTP " + code + " 耗时="
+                            + (System.currentTimeMillis() - t0) + "ms " + resp);
+
+                    String status = null, message = null;
+                    try {
+                        JSONObject r = new JSONObject(resp);
+                        status = r.optString("status");
+                        message = r.optString("message");
+                    } catch (Throwable ignored) { }
+
+                    if ("200".equals(status)) {
+                        notifyStatus(c.label + "·网络 成功");
+                        if ("obd".equals(c.tag)) {
+                            new android.os.Handler(android.os.Looper.getMainLooper())
+                                    .postDelayed(new Runnable() {
+                                        @Override public void run() { pushCarDataToWidget(); }
+                                    }, 800);
+                        }
+                    } else {
+                        notifyStatus(shorten(c.label + "·网络 失败 " + humanNetErr(status, message), 24));
+                    }
+                } catch (Throwable t) {
+                    log("[NET " + c.tag + "] 异常: " + causeOf(t));
+                    notifyStatus(c.label + "·网络 失败(超时)");
+                } finally {
+                    try { if (conn != null) conn.disconnect(); } catch (Throwable ignored) { }
+                }
+            }
+        }, "audikey-net").start();
+    }
+
+    private void refreshObdFromNet() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    String[] cred = readCreds();
+                    final String token = cred[0];
+                    if (token == null) return;
+                    conn = (HttpURLConnection) new URL(API_BASE + "api/car/getCarOBD").openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(15000);
+                    conn.setRequestProperty("Content-Type", "application/json;charset=utf-8");
+                    conn.setRequestProperty("Authorization", token);
+                    int code = conn.getResponseCode();
+                    String resp = readAll(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
+                    if (code != 200) { log("[NET obd] HTTP " + code); return; }
+                    JSONObject r = new JSONObject(resp);
+                    if (!"200".equals(r.optString("status"))) {
+                        log("[NET obd] status=" + r.optString("status"));
+                        return;
+                    }
+                    JSONObject d = r.optJSONObject("data");
+                    if (d == null) return;
+                    pushCarData(d);
+                    log("[NET obd] 车况已从网络刷新");
+                } catch (Throwable t) {
+                    log("[NET obd] 异常: " + causeOf(t));
+                } finally {
+                    try { if (conn != null) conn.disconnect(); } catch (Throwable ignored) { }
+                }
+            }
+        }, "audikey-obd").start();
+    }
+
+    private static String humanNetErr(String status, String message) {
+        if (status == null) return "网络异常";
+        switch (status) {
+            case "-2002":
+            case "-2004": return "车不在线";
+            case "-2003": return "服务器拒绝";
+            case "2030": return "操作冲突";
+            case "2031": return "指令排队中";
+            default:
+                if (message != null && message.length() > 0 && message.length() <= 8) return message;
+                return status;
+        }
+    }
+
+    private static String readAll(InputStream is) throws Exception {
+        if (is == null) return "";
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+        is.close();
+        return new String(bos.toByteArray(), "UTF-8");
+    }
+
+    // ==================== 读奥智联本地库 ====================
+
+    private String readStorage(String key) {
+        Context ctx = sAppCtx;
+        if (ctx == null) return null;
+        android.database.sqlite.SQLiteDatabase sq = null;
+        android.database.Cursor c = null;
+        try {
+            java.io.File db = ctx.getDatabasePath("DCStorage");
+            if (db == null || !db.exists()) return null;
+            sq = android.database.sqlite.SQLiteDatabase.openDatabase(
+                    db.getAbsolutePath(), null,
+                    android.database.sqlite.SQLiteDatabase.OPEN_READONLY);
+
+            String table = null;
+            c = sq.rawQuery("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'DC_%_storage'", null);
+            if (c.moveToFirst()) table = c.getString(0);
+            c.close(); c = null;
+            if (table == null) return null;
+
+            c = sq.rawQuery("SELECT value FROM " + table + " WHERE key=?", new String[]{key});
+            if (c.moveToFirst()) return c.getString(0);
+            return null;
+        } catch (Throwable t) {
+            log("[STORE] 读取 " + key + " 失败: " + causeOf(t));
+            return null;
+        } finally {
+            try { if (c != null) c.close(); } catch (Throwable ignored) { }
+            try { if (sq != null) sq.close(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private String[] readCreds() {
+        String token = readStorage("token");
+        String infoRaw = readStorage("nowCarInfo");
+        String mid = null, secret = null;
+        if (infoRaw != null) {
+            try {
+                JSONObject o = new JSONObject(infoRaw);
+                JSONObject d = o.optJSONObject("data");
+                if (d == null) d = o;
+                mid = d.isNull("machineId") ? null : d.optString("machineId", null);
+                secret = d.isNull("blueToothSecret") ? null : d.optString("blueToothSecret", null);
+            } catch (Throwable t) {
+                log("[STORE] nowCarInfo 解析失败: " + causeOf(t));
+            }
+        }
+        return new String[]{token, mid, secret};
+    }
+
+    // ==================== 车况推送 ====================
+
+    private void pushCarDataToWidget() {
+        try {
+            if (sAppCtx == null) return;
+            String raw = readStorage("nowCarObd");
+            if (raw == null) { log("[DATA] nowCarObd 为空"); return; }
+            JSONObject root = new JSONObject(raw);
+            JSONObject d = root.optJSONObject("data");
+            if (d == null) d = root;
+            pushCarData(d);
+        } catch (Throwable t) {
+            log("[DATA] 读车况失败: " + causeOf(t));
+        }
+    }
+
+    /**
+     * 字段实测：carLocation=总里程；realTimeOilLevel=升；enduranceMileage 恒 0；温度单位 0.1℃
+     */
+    private void pushCarData(JSONObject d) {
+        try {
+            Context ctx = sAppCtx;
+            if (ctx == null) return;
+
+            int fuelI = d.optInt("realTimeOilLevel", 0);
+            int mileI = d.optInt("carLocation", 0);
+            String fuel = fuelI > 0 ? String.valueOf(fuelI) : "--";
+            String mileage = mileI > 0 ? String.valueOf(mileI) : "--";
+            int fuelPct = fuelI > 0 ? Math.min(100, Math.round(fuelI * 100f / FUEL_TANK_L)) : 0;
+
+            int rangeI = d.optInt("enduranceMileage", 0);
+            int rangeEst = rangeI > 0 ? rangeI
+                    : (fuelI > 0 ? Math.round(fuelI * 100f / FUEL_PER_100KM) : 0);
+            String range = rangeEst > 0 ? String.valueOf(rangeEst) : "--";
+
+            String tempOut = fmtTemp(d.optInt("outsideTemperature", 0));
+            // 车内温度熄火时原生层恒为 0（App 自己也置空）；第二行改用电瓶电压。
+            // 官方 App 算法：batteryVolta/10 + "V"，熄火后仍有真实读数，电瓶亏电能早期发现。
+            int voltaRaw = d.optInt("batteryVolta", 0);
+            String tempIn = voltaRaw > 0 ? fmtVolta(voltaRaw) : "--";
+            int online = d.optInt("isOnline", 0);
+            String time = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA)
+                    .format(new java.util.Date());
+
+            Intent data = new Intent("com.yyj.audikey.DATA");
+            data.setPackage("com.yyj.audikey");
+            data.putExtra("range", range);
+            data.putExtra("fuel", fuel);
+            data.putExtra("fuelPct", String.valueOf(fuelPct));
+            data.putExtra("tempOut", tempOut);
+            data.putExtra("tempIn", tempIn);
+            data.putExtra("mileage", mileage);
+            data.putExtra("time", time);
+            data.putExtra("online", online);
+            data.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            ctx.sendBroadcast(data);
+            log("[DATA] 推送 续航=" + range + " 油量=" + fuel + "L(" + fuelPct + "%) 外温=" + tempOut
+                    + " 电瓶=" + tempIn + " 里程=" + mileage + " 在线=" + online);
+        } catch (Throwable t) {
+            log("[DATA] 推送失败: " + causeOf(t));
+        }
+    }
+
+    /** 温度字段单位是 0.1℃，保留 1 位小数（125 → 12.5），与原 App 显示一致 */
+    private static String fmtTemp(int raw) {
+        if (raw == 0) return "--";
+        float v = raw / 10.0f;
+        // 已是整十（如 130 → 13.0）时去掉末尾的 .0，保留一位有效小数
+        if (Math.abs(v - Math.round(v)) < 0.001f) return String.valueOf(Math.round(v));
+        return String.format(java.util.Locale.US, "%.1f", v);
+    }
+
+    /** 电压单位 0.1V（126 → 12.6V），与官方 App 的 batteryVolta/10+"V" 一致 */
+    private static String fmtVolta(int raw) {
+        if (raw <= 0) return "--";
+        return String.format(java.util.Locale.US, "%.1f", raw / 10.0f);
+    }
+
+    // ==================== 反射小工具 ====================
+
+    private static Object callMaybeStatic(Class<?> cls, String name, Class<?>[] types, Object[] args) throws Throwable {
+        Method m = cls.getDeclaredMethod(name, types);
+        m.setAccessible(true);
+        if (Modifier.isStatic(m.getModifiers())) return m.invoke(null, args);
+        Object inst = cls.getDeclaredConstructor().newInstance();
+        return m.invoke(inst, args);
+    }
+
+    private static Object invokeMaybeStatic(Class<?> cls, Method m, Object[] args) throws Throwable {
+        if (Modifier.isStatic(m.getModifiers())) return m.invoke(null, args);
+        Object inst = cls.getDeclaredConstructor().newInstance();
+        return m.invoke(inst, args);
+    }
+
+    private static int parseIntSafe(Object o) {
+        try { return Integer.parseInt(String.valueOf(o)); } catch (Throwable t) { return -1; }
+    }
+
+    private static void mainPost(Runnable r) {
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(r);
+    }
+
+    private static String shorten(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : s.substring(0, max - 1) + "…";
+    }
+
+    /** 异常根因链，反射调用时真正的错误藏在 cause 里 */
+    private static String causeOf(Throwable t) {
+        Throwable cur = t;
+        StringBuilder sb = new StringBuilder();
+        java.util.Set<Throwable> seen = new java.util.HashSet<>();
+        while (cur != null && seen.add(cur)) {
+            if (sb.length() > 0) sb.append(" <- ");
+            sb.append(cur.getClass().getSimpleName()).append(": ").append(cur.getMessage());
+            cur = cur.getCause();
+        }
+        return sb.toString();
+    }
+
+    /** 格式探针：在 App 进程里直接调原生方法，确认各字段该怎么传（不需要车） */
+    private void probeFormats() {
+        try {
+            Class<?> cfgCls = findClass("com.kdwl.ble_plugin.utils.cmdencrypt.SdkCmdConfig", sCl);
+            Object cfg = cfgCls.getDeclaredConstructor().newInstance();
+
+            Method dec = cfgCls.getDeclaredMethod("getDecryptData", String.class);
+            dec.setAccessible(true);
+            for (String s : new String[]{"610100", "NjEwMTAw", "4100", "NDEwMA=="}) {
+                try {
+                    log("[PROBE] getDecryptData(\"" + s + "\") = \"" + dec.invoke(cfg, s) + "\"");
+                } catch (Throwable t) {
+                    log("[PROBE] getDecryptData(\"" + s + "\") 异常: " + causeOf(t));
+                }
+            }
+            probeBean(cfgCls, cfg, "getLock", true);
+            probeBean(cfgCls, cfg, "getLock", false);
+            probeBean(cfgCls, cfg, "getCarOBD", null);
+            notifyStatus("探针完成");
+        } catch (Throwable t) {
+            log("[PROBE] 整体异常: " + causeOf(t));
+        }
+    }
+
+    private void probeBean(Class<?> cfgCls, Object cfg, String method, Boolean boolArg) {
+        try {
+            Object bean = boolArg == null
+                    ? cfgCls.getDeclaredMethod(method).invoke(cfg)
+                    : cfgCls.getDeclaredMethod(method, boolean.class).invoke(cfg, boolArg);
+            if (bean == null) { log("[PROBE] " + method + " 返回 null"); return; }
+            String bt = "-", nd = "-";
+            try { bt = String.valueOf(bean.getClass().getMethod("getBtCmd").invoke(bean)); } catch (Throwable ignored) { }
+            try { nd = String.valueOf(bean.getClass().getMethod("getNetDict").invoke(bean)); } catch (Throwable ignored) { }
+            log("[PROBE] " + method + (boolArg == null ? "()" : "(" + boolArg + ")")
+                    + " btCmd=" + bt + " netDict=" + nd);
+        } catch (Throwable t) {
+            log("[PROBE] " + method + " 异常: " + causeOf(t));
+        }
+    }
+
+    // ==================== hook（埋点，观察真实调用） ====================
+
+    private void hookNativeSendCmd(final XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> cls = findClass("com.kdwl.ble_plugin.KDManager", lp.classLoader);
+            XposedBridge.hookAllMethods(cls, "sendCMD", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    log("[APP sendCMD] ▶ 命中（含 App 自己点的）");
+                    dumpArgs(p.args);
+                }
+            });
+            log("hook 成功: KDManager.sendCMD");
+        } catch (Throwable t) {
+            log("hookNativeSendCmd 失败: " + causeOf(t));
+        }
+    }
+
+    private void hookBleLinkMethods(final XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> cls = findClass("com.kdwl.ble_plugin.KDManager", lp.classLoader);
+            int n = 0;
+            for (final Method m : cls.getDeclaredMethods()) {
+                String name = m.getName();
+                String lower = name.toLowerCase();
+                if (!(lower.contains("connect") || lower.contains("disconnect")
+                        || lower.contains("status") || lower.contains("state"))) continue;
+                try {
+                    final String fname = name;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam p) {
+                            String ret = p.getResult() == null ? "null" : String.valueOf(p.getResult());
+                            log("[APP " + m.getName() + "] 返回=" + ret);
+                            if (fname.toLowerCase().contains("state")) {
+                                new android.os.Handler(android.os.Looper.getMainLooper())
+                                        .postDelayed(new Runnable() {
+                                            @Override public void run() { maybeProbeBle(); }
+                                        }, 1500);
+                            }
+                        }
+                    });
+                    n++;
+                } catch (Throwable ignored) { }
+            }
+            log("hook 成功: KDManager 连接类方法 " + n + " 个");
+        } catch (Throwable t) {
+            log("hookBleLinkMethods 失败: " + causeOf(t));
+        }
+    }
+
+    /** 原生发送管线的进/出，用来定位到底哪一步抛异常 */
+    private void hookSendPipeline(final XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> uni = findClass("com.kdwl.ble_plugin.utils.KDUniManagersUtil", lp.classLoader);
+            XposedBridge.hookAllMethods(uni, "sendCommand", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    log("[管线] 进入 sendCommand 参数数=" + (p.args == null ? 0 : p.args.length));
+                }
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    log("[管线] 离开 sendCommand");
+                }
+            });
+            log("hook 成功: KDUniManagersUtil.sendCommand");
+        } catch (Throwable t) {
+            log("hookSendPipeline 失败: " + causeOf(t));
+        }
+    }
+
+    private static void dumpArgs(Object[] args) {
+        if (args == null) { log("  参数=null"); return; }
+        for (int i = 0; i < args.length; i++) {
+            Object a = args[i];
+            if (a == null) log("  args[" + i + "] = null");
+            else if (a instanceof Map) log("  args[" + i + "] Map = " + dumpMap(a));
+            else log("  args[" + i + "] 类型=" + a.getClass().getName());
+        }
+    }
+
+    private static String dumpMap(Object obj) {
+        if (!(obj instanceof Map)) return String.valueOf(obj);
+        Map<?, ?> m = (Map<?, ?>) obj;
+        StringBuilder sb = new StringBuilder("{");
+        for (Map.Entry<?, ?> e : m.entrySet()) {
+            sb.append(e.getKey()).append("=").append(escape(String.valueOf(e.getValue()))).append(", ");
+        }
+        sb.append("}");
+        return sb.toString();
+    }
+
+    private static String escape(String s) {
+        return s == null ? "null" : s.replace("\n", "\\n").replace("\r", "\\r");
+    }
+
+    // ==================== 日志 ====================
+
+    private static String extLogPath() {
+        try {
+            if (sAppCtx == null) return "(无 context)";
+            java.io.File dir = sAppCtx.getExternalFilesDir(null);
+            return dir == null ? "(不可用)" : new java.io.File(dir, LOG_NAME).getAbsolutePath();
+        } catch (Throwable t) {
+            return "(取路径失败)";
+        }
+    }
+
+    private static void clearLog() {
+        try {
+            new java.io.File(LOG_FILE).delete();
+            java.io.File old = new java.io.File(LOG_FILE + ".old");
+            if (old.exists()) old.delete();
+        } catch (Throwable ignored) { }
+        try {
+            if (sAppCtx != null) {
+                java.io.File dir = sAppCtx.getExternalFilesDir(null);
+                if (dir != null) new java.io.File(dir, LOG_NAME).delete();
+            }
+        } catch (Throwable ignored) { }
+        log("========== 日志已清空，从此刻开始记录 ==========");
+    }
+
+    private static void log(String msg) {
+        XposedBridge.log(TAG + ": " + msg);
+        String line = new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS",
+                java.util.Locale.CHINA).format(new java.util.Date()) + "  " + msg + "\n";
+        writeFile(LOG_FILE, line);
+        try {
+            if (sAppCtx != null) {
+                java.io.File dir = sAppCtx.getExternalFilesDir(null);
+                if (dir != null) writeFile(new java.io.File(dir, LOG_NAME).getAbsolutePath(), line);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private static void writeFile(String path, String line) {
+        try {
+            java.io.File f = new java.io.File(path);
+            if (f.exists() && f.length() > 1024 * 1024) {
+                java.io.File old = new java.io.File(path + ".old");
+                if (old.exists()) old.delete();
+                f.renameTo(old);
+            }
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(path, true);
+            fos.write(line.getBytes("UTF-8"));
+            fos.flush();
+            fos.close();
+        } catch (Throwable ignored) { }
+    }
+
+    private static void notifyStatus(String text) {
+        log("[STATUS] " + text);
+        try {
+            if (sAppCtx == null) return;
+            Intent i = new Intent(ACTION_STATUS);
+            i.setPackage("com.yyj.audikey");
+            i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            i.putExtra("status", text);
+            sAppCtx.sendBroadcast(i);
+        } catch (Throwable ignored) { }
+    }
+}
