@@ -39,6 +39,22 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
             if (cmd == null) return;
             final long clickAt = System.currentTimeMillis();
             final Context app = context.getApplicationContext();
+
+            // 危险指令二次确认（防误触），与 4×2 同一份 SP
+            if (Config.isDangerous(cmd)) {
+                SharedPreferences cf = context.getSharedPreferences(SP, Context.MODE_PRIVATE);
+                String pend = cf.getString("pend_cmd", "");
+                long pendAt = cf.getLong("pend_at", 0L);
+                if (!cmd.equals(pend) || clickAt - pendAt > 5000L) {
+                    cf.edit().putString("pend_cmd", cmd).putLong("pend_at", clickAt).apply();
+                    cf.edit().putString("status", Config.labelOf(cmd) + "? 再点一次")
+                            .putLong("status_at", 0L).putString("status_kind", "cmd").apply();
+                    refreshAll(context);
+                    return;
+                }
+                cf.edit().putString("pend_cmd", "").putLong("pend_at", 0L).apply();
+            }
+
             final boolean isRefresh = "data".equals(cmd);
             context.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
                     .putString("status", isRefresh ? "刷新中" : labelOf(cmd) + " 发送中")
@@ -51,6 +67,7 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
                 f.setPackage("com.kdwl.audi");
                 f.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
                 f.putExtra("cmd", cmd);
+                f.putExtra("fuel", Config.getFuel(context));
                 context.sendBroadcast(f);
             } catch (Throwable ignored) { }
             H.postDelayed(new Runnable() {
@@ -81,9 +98,19 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
             e.putString("time", intent.getStringExtra("time"));
             int online = intent.getIntExtra("online", -1);
             if (online >= 0) e.putInt("online", online);
+            String fuelAuto = intent.getStringExtra("fuelAuto");
+            String fuelSamples = intent.getStringExtra("fuelSamples");
+            String fuelMode = intent.getStringExtra("fuelMode");
+            SharedPreferences.Editor ce = context.getSharedPreferences(
+                    Config.SP, Context.MODE_PRIVATE).edit();
+            if (fuelAuto != null) ce.putString(Config.K_FUEL_AUTO, fuelAuto);
+            if (fuelSamples != null) ce.putString(Config.K_FUEL_SAMPLES, fuelSamples);
+            if (fuelMode != null) ce.putString(Config.K_FUEL_MODE, fuelMode);
+            ce.apply();
             if ("refresh".equals(sp.getString("status_kind", ""))) {
                 e.putString("status", "");
                 e.putString("status_kind", "");
+                e.putLong("status_at", System.currentTimeMillis());
             }
             e.apply();
             refreshAll(context);
@@ -136,6 +163,7 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
         String time = sp.getString("time", "--:--");
         String status = sp.getString("status", "");
 
+        v.setTextViewText(R.id.widget_title_s, Config.getTitle2(context));
         v.setTextViewText(R.id.widget_range_s, isBlank(range) ? "N/A" : range);
         v.setTextViewText(R.id.widget_fuel_s, isBlank(fuelPct) ? "N/A" : fuelPct);
         v.setTextViewText(R.id.widget_time_s, isBlank(status) ? time : shortStatus(status));
@@ -144,8 +172,26 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
 
         // 点时间徽章 = 主动刷新一次车况（进程存活时有效）
         v.setOnClickPendingIntent(R.id.widget_time_s, cmdIntent(context, "data"));
-        v.setOnClickPendingIntent(R.id.btn_unlock_s, cmdIntent(context, "unlock"));
-        v.setOnClickPendingIntent(R.id.btn_lock_s, cmdIntent(context, "lock"));
+        // 两个按钮功能按设置页配置动态绑定
+        int[] btnIds = {R.id.btn_unlock_s, R.id.btn_lock_s};
+        for (int i = 0; i < 2; i++) {
+            String cmd = Config.getBtn2(context, i);
+            v.setTextViewText(btnIds[i], Config.labelOf(cmd));
+            if ("none".equals(cmd)) {
+                v.setOnClickPendingIntent(btnIds[i], null);
+            } else if ("more".equals(cmd)) {
+                v.setOnClickPendingIntent(btnIds[i], openAppIntent(context));
+            } else {
+                Intent bi = new Intent(CarWidgetProvider.ACTION_CMD);
+                bi.setClass(context, getClass());
+                bi.putExtra("cmd", cmd);
+                bi.putExtra("slot", i);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (android.os.Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+                v.setOnClickPendingIntent(btnIds[i],
+                        PendingIntent.getBroadcast(context, 200 + i, bi, flags));
+            }
+        }
         return v;
     }
 
@@ -176,5 +222,16 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
         if ("lock".equals(cmd)) return "上锁";
         if ("search".equals(cmd)) return "寻车";
         return "操作";
+    }
+
+    /** more 功能：显式打开奥智联 App 主界面 */
+    private PendingIntent openAppIntent(Context context) {
+        Intent i = new Intent();
+        i.setComponent(new android.content.ComponentName(
+                "com.kdwl.audi", "io.dcloud.PandoraEntry"));
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (android.os.Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getActivity(context, 1003, i, flags);
     }
 }
