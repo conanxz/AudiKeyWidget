@@ -137,6 +137,8 @@ public class CarWidgetProvider extends AppWidgetProvider {
             SharedPreferences.Editor ce = context.getSharedPreferences(
                     Config.SP, Context.MODE_PRIVATE).edit();
             if (fuelAuto != null) ce.putString(Config.K_FUEL_AUTO, fuelAuto);
+            String fuelAutoReal = intent.getStringExtra("fuelAutoReal");
+            if (fuelAutoReal != null) ce.putString(Config.K_FUEL_AUTO_REAL, fuelAutoReal);
             if (fuelSamples != null) ce.putString(Config.K_FUEL_SAMPLES, fuelSamples);
             if (fuelMode != null) ce.putString(Config.K_FUEL_MODE, fuelMode);
             ce.apply();
