@@ -70,6 +70,8 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static volatile float sFuelPer100km = FUEL_PER_100KM;
     /** false=自动从历史采样反推（手填值仅作兜底）；true=固定用手填值 */
     private static volatile boolean sFuelModeManual = false;
+    /** 最近一次自动油耗是真实反推(true)还是兜底值(false)，随 DATA 推给设置页如实展示 */
+    private static volatile boolean sFuelEstimateReal = false;
     /** 上一轮（加油前那一轮）算出的平均油耗，作为新一轮样本不足时的过渡值 */
     private static volatile float sLastRoundFuel = 0f;
     private static final String BLE_NAME = "AD6848";
@@ -924,7 +926,10 @@ public class HookEntry implements IXposedHookLoadPackage {
         // 连上一轮都没有（首次安装）才回退用户设置值。
         float userFallback = sFuelPer100km;
         float fallback = (!sFuelModeManual && sLastRoundFuel > 0f) ? sLastRoundFuel : userFallback;
-        if (ctx == null || fuelI <= 0 || mileI <= 0) return fallback;
+        if (ctx == null || fuelI <= 0 || mileI <= 0) {
+            sFuelEstimateReal = false;
+            return fallback;
+        }
 
         android.content.SharedPreferences sp =
                 ctx.getSharedPreferences(SP_FUEL, Context.MODE_PRIVATE);
@@ -959,9 +964,10 @@ public class HookEntry implements IXposedHookLoadPackage {
                 samples.clear();
                 persistSamples(sp, samples);
                 log("[FUEL] 里程大幅倒退(" + last[0] + "→" + mileI + ")，清空历史");
+                sFuelEstimateReal = false;
                 return fallback;
             }
-            return estimateFuelFrom(samples, fallback);
+            return settleFuel(estimateFuelFrom(samples, 0f), fallback);
         }
 
         // ① 加油检测：油量比上次采样上涨超过阈值 → 判定为加油事件。
@@ -984,13 +990,24 @@ public class HookEntry implements IXposedHookLoadPackage {
             samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
             persistSamples(sp, samples);
             // 新一轮仅一个点算不出油耗：显示刚结束那一轮的真实值（有）或过渡值（无）
+            sFuelEstimateReal = prevOk;
             return prevOk ? prevRound : fallback;
         }
 
         samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
         while (samples.size() > MAX_FUEL_SAMPLES) samples.remove(0);
         persistSamples(sp, samples);
-        return estimateFuelFrom(samples, fallback);
+        return settleFuel(estimateFuelFrom(samples, 0f), fallback);
+    }
+
+    /** 真实反推值>0 直接用并标记"真值"；否则标记"兜底"并返回兜底值。 */
+    private static float settleFuel(float est, float fallback) {
+        if (est > 0f) {
+            sFuelEstimateReal = true;
+            return est;
+        }
+        sFuelEstimateReal = false;
+        return fallback;
     }
 
     /** 把采样序列持久化到奥智联私有 SP：mile:oil:ts（毫秒） */
@@ -1005,9 +1022,10 @@ public class HookEntry implements IXposedHookLoadPackage {
         sp.edit().putString(KEY_FUEL_SAMPLES, sb.toString()).apply();
     }
 
-    /** 总量法：Σ有效耗油 ÷ Σ有效里程 ×100。短途与长途按真实耗油加权，不被"段数"稀释。 */
+    /** 总量法：Σ有效耗油 ÷ Σ有效里程 ×100。短途与长途按真实耗油加权，不被"段数"稀释。
+     *  算不出真实值（样本<2条 / 累计里程<20km / 超合理区间）时返回 -1，由调用方落兜底并标记非真实。 */
     private static float estimateFuelFrom(java.util.List<int[]> s, float fallback) {
-        if (s == null || s.size() < 2) return fallback;
+        if (s == null || s.size() < 2) return -1f;
         float totalOil = 0f, totalKm = 0f;
         for (int i = 1; i < s.size(); i++) {
             int[] prev = s.get(i - 1);
@@ -1018,10 +1036,10 @@ public class HookEntry implements IXposedHookLoadPackage {
             totalOil += df;
             totalKm += dm;
         }
-        // 累计里程太少，样本不足为凭，回退手填值
-        if (totalKm < 20f) return fallback;
+        // 累计里程太少，样本不足为凭，交回调用方落兜底
+        if (totalKm < 20f) return -1f;
         float avg = totalOil * 100f / totalKm;
-        if (avg < FUEL_MIN || avg > FUEL_MAX) return fallback; // 异常值防护
+        if (avg < FUEL_MIN || avg > FUEL_MAX) return -1f; // 异常值防护
         return avg;
     }
 
@@ -1075,12 +1093,14 @@ public class HookEntry implements IXposedHookLoadPackage {
             data.putExtra("time", time);
             data.putExtra("online", online);
             data.putExtra("fuelAuto", fuelAuto);
+            data.putExtra("fuelAutoReal", sFuelEstimateReal ? "1" : "0");
             data.putExtra("fuelSamples", fuelSamples);
             data.putExtra("fuelMode", sFuelModeManual ? "manual" : "auto");
             data.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             ctx.sendBroadcast(data);
             log("[DATA] 推送 续航=" + range + " 油量=" + fuel + "L(" + fuelPct + "%) 自动油耗="
-                    + fuelAuto + " 生效=" + String.format(java.util.Locale.US, "%.1f", effectiveFuel)
+                    + fuelAuto + (sFuelEstimateReal ? "(真值)" : "(兜底)")
+                    + " 生效=" + String.format(java.util.Locale.US, "%.1f", effectiveFuel)
                     + "(" + (sFuelModeManual ? "手填" : "自动") + ") 采样数="
                     + (fuelSamples.isEmpty() ? 0 : fuelSamples.split(",").length)
                     + " 外温=" + tempOut + " 电瓶=" + tempIn + " 里程=" + mileage + " 在线=" + online);
