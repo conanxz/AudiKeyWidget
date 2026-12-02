@@ -70,8 +70,8 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static volatile float sFuelPer100km = FUEL_PER_100KM;
     /** false=自动从历史采样反推（手填值仅作兜底）；true=固定用手填值 */
     private static volatile boolean sFuelModeManual = false;
-    /** 最近一次自动油耗是真实反推(true)还是兜底值(false)，随 DATA 推给设置页如实展示 */
-    private static volatile boolean sFuelEstimateReal = false;
+    /** 最近一次自动油耗的证据档位：0=样本不足落兜底；1=初步估计(本轮烧油3~5L)；2=真实反推(≥5L) */
+    private static volatile int sFuelTier = 0;
     /** 上一轮（加油前那一轮）算出的平均油耗，作为新一轮样本不足时的过渡值 */
     private static volatile float sLastRoundFuel = 0f;
     /** 最近一次有效融合估计（L/100km），作为新周期证据不足时的融合基线 */
@@ -84,8 +84,10 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static final int MAX_FUEL_SAMPLES = 50;   // 采样条数上限（用户明确要求：取近50次记录）
     private static final int FUEL_WINDOW_DAYS = 14;   // 时间窗口：拉长到两周，覆盖工作日短途+周末长途
     private static final int MIN_DELTA_KM = 1;        // 里程增量小于此值视为原地/加油，跳过
-    private static final int REFUEL_MIN_L = 2;        // 油量上涨≥此值判定为加油（整数油量，避传感器抖动）
-    private static final float FUEL_MIN_OIL = 3f;     // 累计烧油≥此值(L)才认为本轮证据足够出真实估计
+    private static final int REFUEL_MIN_L = 2;        // 残差检测下限：实测油量比预期高≥此值进疑似加油
+    private static final float FUEL_MIN_OIL = 3f;     // 累计烧油≥此值(L)才出初步估计（低置信）
+    private static final float FUEL_REAL_OIL = 5f;    // 累计烧油≥此值(L)才标"真实反推"（评审共识）
+    private static final float BASELINE_K = 8f;       // 基线慢EMA常数 alpha=烧油/(烧油+8)，只在加油结算时更新
     private static final float FUEL_MIN = 3.0f;       // 平均油耗合理性下限 L/100km
     private static final float FUEL_MAX = 25.0f;      // 平均油耗合理性上限 L/100km
 
@@ -933,7 +935,7 @@ public class HookEntry implements IXposedHookLoadPackage {
         float userFallback = sFuelPer100km;
         float fallback = (!sFuelModeManual && sLastRoundFuel > 0f) ? sLastRoundFuel : userFallback;
         if (ctx == null || fuelI <= 0 || mileI <= 0) {
-            sFuelEstimateReal = false;
+            sFuelTier = 0;
             return fallback;
         }
 
@@ -961,6 +963,12 @@ public class HookEntry implements IXposedHookLoadPackage {
 
         int[] last = samples.isEmpty() ? null : samples.get(samples.size() - 1);
 
+        // 物理闸门（评审共识）：油量超出油箱+1L 属坏数据，丢弃本采样
+        if (fuelI > FUEL_TANK_L + 1) {
+            log("[FUEL] 油量读数异常(" + fuelI + "L>油箱" + FUEL_TANK_L + "L)，丢弃");
+            return finishDisplay(fuelTotals(samples), fallback);
+        }
+
         // ⓪ 里程不增长：车况有两路数据源（蓝牙实时 / 网络缓存快照），缓存比实时旧，
         //    里程来回跳。旧快照直接跳过、绝不清历史——1.5.0 在此用"里程倒退清空"，
         //    被两路交替数据把采样清得只剩1-2条，油耗永远回退兜底值（用户实测抓到）。
@@ -969,62 +977,117 @@ public class HookEntry implements IXposedHookLoadPackage {
             if (last[0] - mileI > 200) {
                 samples.clear();
                 persistSamples(sp, samples);
+                clearPending(sp);
                 log("[FUEL] 里程大幅倒退(" + last[0] + "→" + mileI + ")，清空历史");
-                sFuelEstimateReal = false;
+                sFuelTier = 0;
                 return fallback;
             }
-            return finishEstimate(fuelTotals(samples), fallback);
+            return finishDisplay(fuelTotals(samples), fallback);
         }
 
-        // ① 加油检测：油量比上次采样上涨超过阈值 → 判定为加油事件。
-        //    这一跳不计入油耗（中间加了油，里程/油量组合算不出真实消耗），整轮清空，
-        //    把加油后的油量作为新一轮的唯一起点。同时把加油前这一轮算出的真实油耗
-        //    存为 sLastRoundFuel，供新一轮开头样本不足时过渡显示。
-        if (last != null && fuelI >= last[1] + REFUEL_MIN_L) {
-            float prevRound = finishEstimate(fuelTotals(samples), -1f);
-            boolean prevOk = prevRound > 0f;
-            if (prevOk) {
-                sLastRoundFuel = prevRound;
+        // ① 加油检测（残差法）：预期油量 = 上次油量 − 基线油耗×里程增量，实测比预期
+        //    高过阈值 → 疑似加油。比旧判据 f1>f0+2L 强在长间隔下能抓住"加了油但没超过
+        //    旧水位"的情况（漏检会让油耗被严重低估→续航虚高，危险方向）。
+        //    疑似不立即重置（状态机）：挂起，等下一样本确认——回弹噪声下一样本会掉回
+        //    预期（撤销，不重置/不结算/不写基线）；持续偏高才确认结算上一轮。
+        float ratePrior = (sLastValidRate > 0f ? sLastValidRate : fallback) / 100f; // L/km
+        float pendOldFuel = sp.getFloat("pend_old_fuel", 0f);
+        int pendCount = sp.getInt("pend_count", 0);
+        if (pendOldFuel > 0f && pendCount > 0 && pendCount <= samples.size()) {
+            // 挂起中：用疑似起点（挂起时最后一个正常采样）重算残差做确认/撤销
+            int pendOldOdo = sp.getInt("pend_old_odo", 0);
+            float dKm2 = mileI - pendOldOdo;
+            float expected2 = pendOldFuel - ratePrior * dKm2;
+            float sigma2 = 1.0f + 0.25f * ratePrior * dKm2;
+            if (fuelI > expected2 + Math.max(REFUEL_MIN_L, 1.5f * sigma2)) {
+                // 确认加油：结算疑似起点之前的上一轮（这是基线唯一更新时刻）
+                java.util.List<int[]> prevSeg =
+                        new java.util.ArrayList<>(samples.subList(0, pendCount));
+                float[] pt = fuelTotals(prevSeg);
+                float prevDisp = finishDisplay(pt, fallback);
+                if (pt != null && pt[0] >= FUEL_MIN_OIL && pt[1] >= 20f) {
+                    float prevAvg = pt[0] * 100f / pt[1];
+                    if (prevAvg >= FUEL_MIN && prevAvg <= FUEL_MAX) updateBaseline(prevAvg, pt[0]);
+                }
+                sLastRoundFuel = prevDisp;
                 try {
                     ctx.getSharedPreferences(SP_CFG, Context.MODE_PRIVATE).edit()
-                            .putFloat("last_round_fuel", prevRound).apply();
+                            .putFloat("last_round_fuel", prevDisp).apply();
                 } catch (Throwable ignored) { }
-                log("[FUEL] 检测到加油(油量 " + last[1] + "→" + fuelI + "L)，上一轮油耗="
-                        + String.format(java.util.Locale.US, "%.1f", prevRound) + "L，开启新一轮");
+                log("[FUEL] 确认加油(疑似起点" + pendOldFuel + "L→现" + fuelI + "L)，上一轮显示="
+                        + String.format(java.util.Locale.US, "%.1f", prevDisp) + "，基线已按原始段慢更新");
+                // 新一轮从疑似加油后的第一个采样（候选点）起步
+                int pendMile = sp.getInt("pend_mile", 0);
+                int pendFuel = sp.getInt("pend_fuel", 0);
+                samples.clear();
+                if (pendMile > 0 && pendFuel > 0)
+                    samples.add(new int[]{pendMile, pendFuel, 0});
+                samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
+                persistSamples(sp, samples);
+                clearPending(sp);
+                return prevDisp;   // 新一轮证据不足，显示上一轮的值，档位由 finishDisplay 标好
+            } else {
+                // 撤销：油表回弹/坡道噪声掉了回来。不重置、不结算、不写基线；
+                // 候选采样保留在序列里（其后的下降段按真实下降计入，总台阶不丢）
+                log("[FUEL] 疑似加油被撤销(疑似起点" + pendOldFuel + "L→现" + fuelI + "L，回落)，继续原周期");
+                clearPending(sp);
+                pendOldFuel = 0f;
             }
-            samples.clear();
-            samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
-            persistSamples(sp, samples);
-            // 新一轮仅一个点算不出油耗：显示刚结束那一轮的真实值（有）或过渡值（无）
-            sFuelEstimateReal = prevOk;
-            return prevOk ? prevRound : fallback;
+        }
+        if (last != null && pendOldFuel <= 0f) {
+            float dKm = mileI - last[0];
+            float expected = last[1] - ratePrior * dKm;
+            float sigma = 1.0f + 0.25f * ratePrior * dKm;
+            if (fuelI > expected + Math.max(REFUEL_MIN_L, 1.5f * sigma)) {
+                // 新疑似：挂起待确认，本轮不重置、不结算
+                sp.edit()
+                  .putFloat("pend_old_fuel", last[1])
+                  .putInt("pend_old_odo", last[0])
+                  .putInt("pend_count", samples.size())
+                  .putInt("pend_mile", mileI)
+                  .putInt("pend_fuel", fuelI)
+                  .apply();
+                log("[FUEL] 疑似加油(预期" + String.format(java.util.Locale.US, "%.1f", expected)
+                        + "L 实际" + fuelI + "L)，挂起待下一样本确认");
+            }
         }
 
         samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
         while (samples.size() > MAX_FUEL_SAMPLES) samples.remove(0);
         persistSamples(sp, samples);
-        return finishEstimate(fuelTotals(samples), fallback);
+        return finishDisplay(fuelTotals(samples), fallback);
+    }
+
+    /** 清掉加油挂起状态 */
+    private static void clearPending(android.content.SharedPreferences sp) {
+        sp.edit().remove("pend_old_fuel").remove("pend_old_odo")
+                .remove("pend_count").remove("pend_mile").remove("pend_fuel").apply();
     }
 
     /**
-     * 结算油耗估计：总量法均值 + 按烧油量证据向基线加权融合（取消"够20km硬切换"的悬崖）。
-     * w = 本轮烧油L ÷ (烧油L + 3L)：刚加油/新周期证据少 → 基线为主；烧油多了 → 本轮均值为主。
-     * 基线 = 最近一次有效估计（last_valid_rate），无则不融合直接用本轮均值。
-     * 有效条件：样本≥2条、累计里程≥20km、累计烧油≥3L、均值在合理区间；不满足返回 fallback 并标"兜底"。
+     * 展示值：总量法原始段均值 + 按烧油量向基线加权融合（取消"够20km硬切换"的悬崖）。
+     * w = 本轮烧油L ÷ (烧油L + 3L)：证据少 → 基线为主；烧油多了 → 本轮均值为主。
+     * ★只算显示，绝不写回基线——融合输出回流基线是 IIR 自反馈，会慢漂移（评审共识）。
+     * 证据档位：烧油≥5L 真实反推(2)；3~5L 初步估计(1)；不足/异常 → 兜底(0)。
      */
-    private static float finishEstimate(float[] totals, float fallback) {
+    private static float finishDisplay(float[] totals, float fallback) {
         if (totals == null) {
-            sFuelEstimateReal = false;
+            sFuelTier = 0;
             return fallback;
         }
         float totalOil = totals[0], totalKm = totals[1];
         if (totalKm < 20f || totalOil < FUEL_MIN_OIL) {
-            sFuelEstimateReal = false;
+            sFuelTier = 0;
             return fallback;
         }
         float avg = totalOil * 100f / totalKm;
         if (avg < FUEL_MIN || avg > FUEL_MAX) {
-            sFuelEstimateReal = false;
+            sFuelTier = 0;
+            if (avg < FUEL_MIN) {
+                // 漏检加油的典型特征：油耗低得离谱。该段不进基线，只记日志（可见降级）
+                log("[FUEL] 段均油耗异常偏低(" + String.format(java.util.Locale.US, "%.1f", avg)
+                        + "L/100km)，疑似漏检加油，该段不作为基线证据");
+            }
             return fallback;
         }
         float rate = avg;
@@ -1032,15 +1095,30 @@ public class HookEntry implements IXposedHookLoadPackage {
             float w = totalOil / (totalOil + 3f);
             rate = w * avg + (1f - w) * sLastValidRate;
         }
-        sLastValidRate = rate;
-        try {
-            // SP 由调用方上下文持有，这里借 ThreadLocal 不划算；直接用 sAppCtx 落盘
-            android.content.Context c = sAppCtx;
-            if (c != null) c.getSharedPreferences(SP_CFG, Context.MODE_PRIVATE)
-                    .edit().putFloat("last_valid_rate", rate).apply();
-        } catch (Throwable ignored) { }
-        sFuelEstimateReal = true;
+        sFuelTier = totalOil >= FUEL_REAL_OIL ? 2 : 1;
         return rate;
+    }
+
+    /**
+     * 基线更新：只吃"原始段均值"，不吃融合输出；只在加油结算时调用（每段最多一次）。
+     * 慢 EMA：alpha = 烧油L/(烧油L+8)，小段影响小、大段影响大；无基线时冷启动直接取段均值。
+     */
+    private static void updateBaseline(float avg, float burned) {
+        float nv;
+        if (sLastValidRate <= 0f) {
+            nv = avg;
+        } else {
+            float alpha = burned / (burned + BASELINE_K);
+            nv = sLastValidRate + alpha * (avg - sLastValidRate);
+        }
+        if (nv >= FUEL_MIN && nv <= FUEL_MAX) {
+            sLastValidRate = nv;
+            try {
+                android.content.Context c = sAppCtx;
+                if (c != null) c.getSharedPreferences(SP_CFG, Context.MODE_PRIVATE)
+                        .edit().putFloat("last_valid_rate", nv).apply();
+            } catch (Throwable ignored) { }
+        }
     }
 
     /** 总量法统计：Σ有效耗油(L) 与 Σ有效里程(km)。样本<2条返回 null。
@@ -1092,6 +1170,8 @@ public class HookEntry implements IXposedHookLoadPackage {
             float effectiveFuel = sFuelModeManual ? sFuelPer100km : autoFuel;
             int rangeEst = rangeI > 0 ? rangeI
                     : (fuelI > 0 ? Math.round(fuelI * 100f / effectiveFuel) : 0);
+            // 本地反推的续航取整到 5km：整数升量化会让个位数字跳动，取整掩盖（评审建议）
+            if (rangeI <= 0 && rangeEst > 0) rangeEst = Math.max(5, (rangeEst / 5) * 5);
             String range = rangeEst > 0 ? String.valueOf(rangeEst) : "--";
             String fuelAuto = String.format(java.util.Locale.US, "%.1f", autoFuel);
             // 采样历史原始串，推给桌面进程供设置页核对
@@ -1122,13 +1202,13 @@ public class HookEntry implements IXposedHookLoadPackage {
             data.putExtra("time", time);
             data.putExtra("online", online);
             data.putExtra("fuelAuto", fuelAuto);
-            data.putExtra("fuelAutoReal", sFuelEstimateReal ? "1" : "0");
+            data.putExtra("fuelAutoReal", String.valueOf(sFuelTier));
             data.putExtra("fuelSamples", fuelSamples);
             data.putExtra("fuelMode", sFuelModeManual ? "manual" : "auto");
             data.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             ctx.sendBroadcast(data);
             log("[DATA] 推送 续航=" + range + " 油量=" + fuel + "L(" + fuelPct + "%) 自动油耗="
-                    + fuelAuto + (sFuelEstimateReal ? "(真值)" : "(兜底)")
+                    + fuelAuto + (sFuelTier == 2 ? "(真实反推)" : sFuelTier == 1 ? "(初步估计)" : "(兜底)")
                     + " 生效=" + String.format(java.util.Locale.US, "%.1f", effectiveFuel)
                     + "(" + (sFuelModeManual ? "手填" : "自动") + ") 采样数="
                     + (fuelSamples.isEmpty() ? 0 : fuelSamples.split(",").length)
