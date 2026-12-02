@@ -88,7 +88,7 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static final float FUEL_MIN_OIL = 3f;     // 累计烧油≥此值(L)才出初步估计（低置信）
     private static final float FUEL_REAL_OIL = 5f;    // 累计烧油≥此值(L)才标"真实反推"（评审共识）
     private static final float BASELINE_K = 8f;       // 基线慢EMA常数 alpha=烧油/(烧油+8)，只在加油结算时更新
-    private static final float FUEL_MIN = 3.0f;       // 平均油耗合理性下限 L/100km
+    private static final float FUEL_MIN = 3.5f;       // 平均油耗合理性下限 L/100km（绝对物理下限，漏检加油探针，不依赖基线）
     private static final float FUEL_MAX = 25.0f;      // 平均油耗合理性上限 L/100km
 
     private static ClassLoader sCl;
@@ -990,16 +990,12 @@ public class HookEntry implements IXposedHookLoadPackage {
         //    旧水位"的情况（漏检会让油耗被严重低估→续航虚高，危险方向）。
         //    疑似不立即重置（状态机）：挂起，等下一样本确认——回弹噪声下一样本会掉回
         //    预期（撤销，不重置/不结算/不写基线）；持续偏高才确认结算上一轮。
-        float ratePrior = (sLastValidRate > 0f ? sLastValidRate : fallback) / 100f; // L/km
         float pendOldFuel = sp.getFloat("pend_old_fuel", 0f);
         int pendCount = sp.getInt("pend_count", 0);
         if (pendOldFuel > 0f && pendCount > 0 && pendCount <= samples.size()) {
             // 挂起中：用疑似起点（挂起时最后一个正常采样）重算残差做确认/撤销
             int pendOldOdo = sp.getInt("pend_old_odo", 0);
-            float dKm2 = mileI - pendOldOdo;
-            float expected2 = pendOldFuel - ratePrior * dKm2;
-            float sigma2 = 1.0f + 0.25f * ratePrior * dKm2;
-            if (fuelI > expected2 + Math.max(REFUEL_MIN_L, 1.5f * sigma2)) {
+            if (refuelSuspected(pendOldFuel, pendOldOdo, fuelI, mileI)) {
                 // 确认加油：结算疑似起点之前的上一轮（这是基线唯一更新时刻）
                 java.util.List<int[]> prevSeg =
                         new java.util.ArrayList<>(samples.subList(0, pendCount));
@@ -1009,23 +1005,28 @@ public class HookEntry implements IXposedHookLoadPackage {
                     float prevAvg = pt[0] * 100f / pt[1];
                     if (prevAvg >= FUEL_MIN && prevAvg <= FUEL_MAX) updateBaseline(prevAvg, pt[0]);
                 }
-                sLastRoundFuel = prevDisp;
+                // 过渡值用"吸收完段证据后的基线"，不用融合显示值——平滑只发生一次，
+                // 融合输出回流 = 双重平滑/自漂移（评审共识）。显示连续性由 w 与慢EMA吸收。
+                sLastRoundFuel = sLastValidRate > 0f ? sLastValidRate : prevDisp;
                 try {
                     ctx.getSharedPreferences(SP_CFG, Context.MODE_PRIVATE).edit()
-                            .putFloat("last_round_fuel", prevDisp).apply();
+                            .putFloat("last_round_fuel", sLastRoundFuel).apply();
                 } catch (Throwable ignored) { }
                 log("[FUEL] 确认加油(疑似起点" + pendOldFuel + "L→现" + fuelI + "L)，上一轮显示="
-                        + String.format(java.util.Locale.US, "%.1f", prevDisp) + "，基线已按原始段慢更新");
-                // 新一轮从疑似加油后的第一个采样（候选点）起步
+                        + String.format(java.util.Locale.US, "%.1f", prevDisp) + "，过渡值=基线"
+                        + String.format(java.util.Locale.US, "%.1f", sLastRoundFuel));
+                // 新一轮从疑似加油后的第一个采样（候选点）起步；
+                // 满油锚点：读数接近满箱时按满箱计（满箱读数只会偏低不会偏高，段起点误差单侧化）
                 int pendMile = sp.getInt("pend_mile", 0);
                 int pendFuel = sp.getInt("pend_fuel", 0);
+                if (pendFuel >= FUEL_TANK_L - 2) pendFuel = FUEL_TANK_L;
                 samples.clear();
                 if (pendMile > 0 && pendFuel > 0)
                     samples.add(new int[]{pendMile, pendFuel, 0});
                 samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
                 persistSamples(sp, samples);
                 clearPending(sp);
-                return prevDisp;   // 新一轮证据不足，显示上一轮的值，档位由 finishDisplay 标好
+                return prevDisp;   // 新一轮证据不足，显示过渡值，档位由 finishDisplay 标好
             } else {
                 // 撤销：油表回弹/坡道噪声掉了回来。不重置、不结算、不写基线；
                 // 候选采样保留在序列里（其后的下降段按真实下降计入，总台阶不丢）
@@ -1034,22 +1035,16 @@ public class HookEntry implements IXposedHookLoadPackage {
                 pendOldFuel = 0f;
             }
         }
-        if (last != null && pendOldFuel <= 0f) {
-            float dKm = mileI - last[0];
-            float expected = last[1] - ratePrior * dKm;
-            float sigma = 1.0f + 0.25f * ratePrior * dKm;
-            if (fuelI > expected + Math.max(REFUEL_MIN_L, 1.5f * sigma)) {
-                // 新疑似：挂起待确认，本轮不重置、不结算
-                sp.edit()
-                  .putFloat("pend_old_fuel", last[1])
-                  .putInt("pend_old_odo", last[0])
-                  .putInt("pend_count", samples.size())
-                  .putInt("pend_mile", mileI)
-                  .putInt("pend_fuel", fuelI)
-                  .apply();
-                log("[FUEL] 疑似加油(预期" + String.format(java.util.Locale.US, "%.1f", expected)
-                        + "L 实际" + fuelI + "L)，挂起待下一样本确认");
-            }
+        if (last != null && pendOldFuel <= 0f && refuelSuspected(last[1], last[0], fuelI, mileI)) {
+            // 新疑似：挂起待确认，本轮不重置、不结算
+            sp.edit()
+              .putFloat("pend_old_fuel", last[1])
+              .putInt("pend_old_odo", last[0])
+              .putInt("pend_count", samples.size())
+              .putInt("pend_mile", mileI)
+              .putInt("pend_fuel", fuelI)
+              .apply();
+            log("[FUEL] 疑似加油(上次" + last[1] + "L 现实际" + fuelI + "L)，挂起待下一样本确认");
         }
 
         samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
@@ -1062,6 +1057,24 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static void clearPending(android.content.SharedPreferences sp) {
         sp.edit().remove("pend_old_fuel").remove("pend_old_odo")
                 .remove("pend_count").remove("pend_mile").remove("pend_fuel").apply();
+    }
+
+    /**
+     * 加油疑似判定（两档）：
+     *  - 有基线：残差法。预期油量 = 锚点油量 − 基线油耗×Δ里程，实测 > 预期 + max(2L, 1.5σ)
+     *    判疑似。长间隔下能抓"加了油但没超过旧水位"的漏检（漏检→油耗低估→续航虚高，危险方向）。
+     *  - 冷启动（基线未建立）：残差依赖不可靠的手填 prior，退回原始跃升规则（≥3L），
+     *    宁可漏检不错杀——错杀会切出烧油不足3L的短段并污染唯一的历史（评审共识）。
+     */
+    private static boolean refuelSuspected(float anchorFuel, float anchorOdo, float fuelI, float mileI) {
+        if (sLastValidRate > 0f) {
+            float ratePrior = sLastValidRate / 100f;   // L/km
+            float dKm = mileI - anchorOdo;
+            float expected = anchorFuel - ratePrior * dKm;
+            float sigma = 1.0f + 0.25f * ratePrior * dKm;
+            return fuelI > expected + Math.max(REFUEL_MIN_L, 1.5f * sigma);
+        }
+        return fuelI >= anchorFuel + 3;
     }
 
     /**
