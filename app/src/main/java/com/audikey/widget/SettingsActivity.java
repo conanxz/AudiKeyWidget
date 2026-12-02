@@ -88,6 +88,11 @@ public class SettingsActivity extends Activity {
         rp.topMargin = dp(4);
         refreshData.setLayoutParams(rp);
         refreshData.setOnClickListener(v -> {
+            // 先把手填油耗/模式落盘——1.6.0 曾只发广播不保存，重开页面输入值"变回旧值"
+            getSharedPreferences(Config.SP, MODE_PRIVATE).edit()
+                    .putString(Config.K_FUEL, fuelText())
+                    .putString(Config.K_FUEL_MODE, modeKey())
+                    .apply();
             // 无界面唤醒奥智联进程后再请求，进程没启动也能刷新
             WakeUtil.ensureAudiAlive(this);
             Intent i = new Intent("com.audikey.widget.CMD");
@@ -98,6 +103,10 @@ public class SettingsActivity extends Activity {
             i.putExtra("mode", modeKey());
             sendBroadcast(i);
             Toast.makeText(this, "已请求刷新，稍候查看小部件", Toast.LENGTH_SHORT).show();
+            // 数据回来后自动刷新本页展示（6s/12s 各试一次，覆盖唤醒+注入+取数耗时）
+            android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+            h.postDelayed(this::updateFuelInfo, 6000);
+            h.postDelayed(this::updateFuelInfo, 12000);
         });
         root.addView(refreshData);
         updateFuelInfo();
@@ -154,6 +163,7 @@ public class SettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (mScroll != null) mScroll.post(() -> mScroll.scrollTo(0, 0));
+        updateFuelInfo(); // 重进页面时按最新缓存展示
     }
 
     /** 展示自动算出的油耗与历史采样记录，供用户核对 */
@@ -162,9 +172,12 @@ public class SettingsActivity extends Activity {
         String samples = Config.getFuelSamples(this);
         if (auto == null || auto.isEmpty()) {
             tvAutoInfo.setText("自动计算：暂无记录（打开奥智联 App 或点“刷新车况数据”后才有）");
-        } else {
-            tvAutoInfo.setText("自动算出的油耗：" + auto + " L/100km（当前"
+        } else if (Config.isFuelAutoReal(this)) {
+            tvAutoInfo.setText("自动算出的油耗：" + auto + " L/100km（真实反推；当前"
                     + (Config.FUEL_MODE_MANUAL.equals(Config.getFuelMode(this)) ? "手填模式，续航用手填值" : "自动模式，续航用此值") + "）");
+        } else {
+            tvAutoInfo.setText("自动算出：样本不足，暂用兜底 " + auto + " L/100km"
+                    + "（开车累计满 20 公里后才会出真实反推值）");
         }
         if (samples == null || samples.isEmpty()) {
             tvSamples.setText("历史采样：暂无。每次刷新车况会记一条 (里程, 油量)，攒够后自动反推油耗。");
