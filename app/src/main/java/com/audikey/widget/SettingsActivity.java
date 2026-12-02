@@ -172,12 +172,18 @@ public class SettingsActivity extends Activity {
         String samples = Config.getFuelSamples(this);
         if (auto == null || auto.isEmpty()) {
             tvAutoInfo.setText("自动计算：暂无记录（打开奥智联 App 或点“刷新车况数据”后才有）");
-        } else if (Config.isFuelAutoReal(this)) {
-            tvAutoInfo.setText("自动算出的油耗：" + auto + " L/100km（真实反推；当前"
-                    + (Config.FUEL_MODE_MANUAL.equals(Config.getFuelMode(this)) ? "手填模式，续航用手填值" : "自动模式，续航用此值") + "）");
         } else {
-            tvAutoInfo.setText("自动算出：样本不足，暂用兜底 " + auto + " L/100km"
-                    + "（开车累计满 20 公里后才会出真实反推值）");
+            int tier = Config.getFuelAutoTier(this);
+            String modeTxt = Config.FUEL_MODE_MANUAL.equals(Config.getFuelMode(this))
+                    ? "手填模式，续航用手填值" : "自动模式，续航用此值";
+            if (tier == 2) {
+                tvAutoInfo.setText("自动算出的油耗：" + auto + " L/100km（真实反推；当前" + modeTxt + "）");
+            } else if (tier == 1) {
+                tvAutoInfo.setText("初步估计：" + auto + " L/100km（本轮烧油 3~5 升，低置信；当前" + modeTxt + "）");
+            } else {
+                tvAutoInfo.setText("自动算出：样本不足，暂用兜底 " + auto + " L/100km"
+                        + "（开车累计满 20 公里且烧油 3 升后才会出估计值）");
+            }
         }
         if (samples == null || samples.isEmpty()) {
             tvSamples.setText("历史采样：暂无。每次刷新车况会记一条 (里程, 油量)，攒够后自动反推油耗。");
