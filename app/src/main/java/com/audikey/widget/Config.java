@@ -34,12 +34,12 @@ public final class Config {
 
     /** 全部可选功能：key 与 HookEntry.buildCmd 里的 cmd 一一对应 */
     public static final String[] CMD_KEYS = {
-            "unlock", "lock", "search", "data", "stop", "ac_on", "ac_off", "more", "none"
+            "unlock", "lock", "search", "data", "start", "stop", "ac_on", "ac_off", "more", "none"
     };
     /** 与 CMD_KEYS 对齐的显示名，标注实测状态 */
     public static final String[] CMD_LABELS = {
             "解锁（已验证）", "上锁（已验证）", "寻车（已验证）", "刷新车况（可靠）",
-            "熄火（未实测）", "开空调（未实测）", "关空调（未实测）",
+            "启动（官方报文·未实测）", "熄火（官方报文·未实测）", "开空调（未实测）", "关空调（未实测）",
             "打开奥智联App", "无（禁用）"
     };
 
@@ -84,14 +84,15 @@ public final class Config {
 
     public static String getBtn4(Context c, int slot) {
         String[] def = DEF_BTN_4;
-        return def(sp(c).getString(K_BTN_4_0 + slot,
+        // key 必须与 SettingsActivity 保存的 K_BTN_4_xxx 一致（1.5.0 曾拼成 btn4_0+slot 导致 DIY 永远不生效）
+        return def(sp(c).getString("btn4_" + slot,
                 slot >= 0 && slot < def.length ? def[slot] : "none"),
                 slot >= 0 && slot < def.length ? def[slot] : "none");
     }
 
     public static String getBtn2(Context c, int slot) {
         String[] def = DEF_BTN_2;
-        return def(sp(c).getString(K_BTN_2_0 + slot,
+        return def(sp(c).getString("btn2_" + slot,
                 slot >= 0 && slot < def.length ? def[slot] : "none"),
                 slot >= 0 && slot < def.length ? def[slot] : "none");
     }
@@ -108,6 +109,7 @@ public final class Config {
         if ("search".equals(cmd)) return "寻车";
         if ("data".equals(cmd)) return "刷新";
         if ("stop".equals(cmd)) return "熄火";
+        if ("start".equals(cmd)) return "启动";
         if ("start".equals(cmd)) return "启动";
         if ("ac_on".equals(cmd)) return "开空调";
         if ("ac_off".equals(cmd)) return "关空调";
