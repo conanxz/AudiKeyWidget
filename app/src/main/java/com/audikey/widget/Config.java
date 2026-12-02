@@ -16,6 +16,7 @@ public final class Config {
     public static final String K_FUEL = "fuel_per_100km";
     public static final String K_FUEL_MODE = "fuel_mode";       // auto=历史采样反推 / manual=固定手填
     public static final String K_FUEL_AUTO = "fuel_auto";       // 桌面进程缓存：最近一次算出的油耗
+    public static final String K_FUEL_AUTO_REAL = "fuel_auto_real"; // "1"=真实反推 / "0"=样本不足落兜底
     public static final String K_FUEL_SAMPLES = "fuel_samples"; // 桌面进程缓存：采样历史串 mile:oil,...
     public static final String K_TITLE_4 = "car_title_4x2";
     public static final String K_TITLE_2 = "car_title_2x2";
@@ -66,6 +67,11 @@ public final class Config {
     public static String getFuelAuto(Context c) {
         String v = sp(c).getString(K_FUEL_AUTO, "");
         return v == null ? "" : v;
+    }
+
+    /** 最近一次自动油耗是否为真实反推（false=样本不足落兜底） */
+    public static boolean isFuelAutoReal(Context c) {
+        return "1".equals(sp(c).getString(K_FUEL_AUTO_REAL, ""));
     }
 
     /** 桌面进程缓存的采样历史串，格式 "mile:oil,mile:oil,..."，可能为空 */
