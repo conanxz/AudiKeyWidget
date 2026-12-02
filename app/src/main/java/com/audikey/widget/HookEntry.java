@@ -77,7 +77,7 @@ public class HookEntry implements IXposedHookLoadPackage {
     // ---- 真实油耗估算：从历史 (里程, 油量) 采样反推百公里油耗 ----
     private static final String SP_FUEL = "audikey_fuel_samples";
     private static final String KEY_FUEL_SAMPLES = "samples";
-    private static final int MAX_FUEL_SAMPLES = 300;  // 采样条数上限（主要靠时间窗口控制）
+    private static final int MAX_FUEL_SAMPLES = 50;   // 采样条数上限（用户明确要求：取近50次记录）
     private static final int FUEL_WINDOW_DAYS = 14;   // 时间窗口：拉长到两周，覆盖工作日短途+周末长途
     private static final int MIN_DELTA_KM = 1;        // 里程增量小于此值视为原地/加油，跳过
     private static final int REFUEL_MIN_L = 2;        // 油量上涨≥此值判定为加油（整数油量，避传感器抖动）
@@ -317,11 +317,18 @@ public class HookEntry implements IXposedHookLoadPackage {
             c.btCmd = "NjkwMTAw";                 // Base64("690100")
             c.netDictJson = "{\"search_status\":0}";
         } else if ("stop".equals(cmd)) {
-            // 熄火：报文表 65020000，未在车边实测；蓝牙发明文，网络兜底未经确认
+            // 远程熄火：官方 flameout()，报文表 65020000（官方 JS 反编译核实）
             c.label = "熄火"; c.netCmd = "CMD_ENGINE"; c.cmdType = 101; c.safeType = 0;
-            c.hint = "熄火";
+            c.hint = "远程熄火";
             c.btCmd = "NjUwMjAwMDA=";             // Base64("65020000")
-            c.netDictJson = "{\"flag\":0}";
+            c.netDictJson = "{\"flag\":0,\"engine_time\":0}";
+        } else if ("start".equals(cmd)) {
+            // 远程启动：官方 startUp(flag=1, engineTime=10分钟, temperature=160=16.0℃)，
+            // 即启动弹窗"不开空调"路径（开空调时 flag=3）。报文表 6504|01|0a|00a0。
+            c.label = "启动"; c.netCmd = "CMD_ENGINE"; c.cmdType = 101; c.safeType = 0;
+            c.hint = "远程启动车辆（10分钟后自动熄火）";
+            c.btCmd = "NjUwNDAxMGEwMGEw";         // Base64("6504010a00a0")
+            c.netDictJson = "{\"flag\":1,\"engine_time\":10,\"temperature\":160}";
         } else if ("ac_on".equals(cmd)) {
             // 开空调：报文表 660101，未实测
             c.label = "开空调"; c.netCmd = "CMD_AC"; c.cmdType = 102; c.safeType = 0;
@@ -905,8 +912,8 @@ public class HookEntry implements IXposedHookLoadPackage {
      *
      * 防脏数据：
      *  - 时间窗口 FUEL_WINDOW_DAYS（默认14天）：拉长到两周，覆盖工作日短途+周末长途；
-     *  - 车没动（里程油量都没变）的重复刷新不新增样本；
-     *  - 里程倒退（换车/数据重置）清空历史；
+     *  - 里程不增长的旧快照（另一路数据源）直接跳过，采样水位单调递增；
+     *  - 采样上限 50 条（近50次），超出一并只保留最近的；
      *  - 加油（油量上升）段自动排除；
      *  - 单段里程<1km（原地/加油）跳过；
      *  - 累计里程太少或平均油耗超出合理区间时回退手填值，保证续航永远有数。
@@ -943,6 +950,20 @@ public class HookEntry implements IXposedHookLoadPackage {
 
         int[] last = samples.isEmpty() ? null : samples.get(samples.size() - 1);
 
+        // ⓪ 里程不增长：车况有两路数据源（蓝牙实时 / 网络缓存快照），缓存比实时旧，
+        //    里程来回跳。旧快照直接跳过、绝不清历史——1.5.0 在此用"里程倒退清空"，
+        //    被两路交替数据把采样清得只剩1-2条，油耗永远回退兜底值（用户实测抓到）。
+        //    只有里程大幅倒退（>200km，真·换车/数据重置）才清空重来。
+        if (last != null && mileI <= last[0]) {
+            if (last[0] - mileI > 200) {
+                samples.clear();
+                persistSamples(sp, samples);
+                log("[FUEL] 里程大幅倒退(" + last[0] + "→" + mileI + ")，清空历史");
+                return fallback;
+            }
+            return estimateFuelFrom(samples, fallback);
+        }
+
         // ① 加油检测：油量比上次采样上涨超过阈值 → 判定为加油事件。
         //    这一跳不计入油耗（中间加了油，里程/油量组合算不出真实消耗），整轮清空，
         //    把加油后的油量作为新一轮的唯一起点。同时把加油前这一轮算出的真实油耗
@@ -966,12 +987,6 @@ public class HookEntry implements IXposedHookLoadPackage {
             return prevOk ? prevRound : fallback;
         }
 
-        // ② 车没动：里程和油量都没变，不堆积样本，直接用现有历史算
-        if (last != null && last[0] == mileI && last[1] == fuelI) {
-            return estimateFuelFrom(samples, fallback);
-        }
-        // ③ 里程倒退：视为数据重置/换车，清空历史
-        if (last != null && mileI < last[0]) samples.clear();
         samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
         while (samples.size() > MAX_FUEL_SAMPLES) samples.remove(0);
         persistSamples(sp, samples);
