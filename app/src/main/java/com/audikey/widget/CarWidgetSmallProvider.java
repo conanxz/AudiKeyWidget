@@ -72,6 +72,24 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
                 f.putExtra("fuel", Config.getFuel(context));
                 context.sendBroadcast(f);
             } catch (Throwable ignored) { }
+            // 送达确认补发（与 4×2 同一套机制）：4 秒无 STATUS/DATA 回执说明
+            // 第一次广播落在进程冷启动、接收器注册前被丢，补发一次（补发前再拉一次进程）。
+            H.postDelayed(new Runnable() {
+                @Override public void run() {
+                    SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
+                    if (s.getLong("status_at", 0L) >= clickAt) return; // 模块已收到，不补发
+                    WakeUtil.ensureAudiAlive(app);
+                    try {
+                        Intent r = new Intent(CarWidgetProvider.ACTION_CMD);
+                        r.setPackage("com.kdwl.audi");
+                        r.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                        r.putExtra("cmd", cmd);
+                        r.putExtra("fuel", Config.getFuel(app));
+                        app.sendBroadcast(r);
+                    } catch (Throwable ignored) { }
+                }
+            }, 4000);
+            // 12 秒仍无回执 → 明确提示无响应（最多补发一次，不无限重试）
             H.postDelayed(new Runnable() {
                 @Override public void run() {
                     SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);

@@ -101,6 +101,27 @@ public class CarWidgetProvider extends AppWidgetProvider {
                 f.putExtra("fuel", Config.getFuel(context));
                 context.sendBroadcast(f);
             } catch (Throwable ignored) { }
+            // 送达确认补发：模块收到指令后几乎立刻回 STATUS 回执（"连接蓝牙中"等），
+            // 刷新的回执则是 DATA 广播（同样会更新 status_at）。若 4 秒仍无回执，
+            // 说明第一次广播落在了进程冷启动、CMD 接收器注册完成之前被永久丢弃——
+            // 此时进程多半已注入完毕，补发一次必达。只在确认丢失时补发，不会双重执行。
+            H.postDelayed(new Runnable() {
+                @Override public void run() {
+                    SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
+                    if (s.getLong("status_at", 0L) >= clickAt) return; // 模块已收到，不补发
+                    // 防第一次 startService 被系统拦下进程没起来：补发前再拉一次
+                    WakeUtil.ensureAudiAlive(app);
+                    try {
+                        Intent r = new Intent(ACTION_CMD);
+                        r.setPackage("com.kdwl.audi");
+                        r.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                        r.putExtra("cmd", cmd);
+                        r.putExtra("fuel", Config.getFuel(app));
+                        app.sendBroadcast(r);
+                    } catch (Throwable ignored) { }
+                }
+            }, 4000);
+            // 12 秒仍无回执 → 明确提示无响应（最多补发一次，不无限重试）
             H.postDelayed(new Runnable() {
                 @Override public void run() {
                     SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
