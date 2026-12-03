@@ -100,12 +100,18 @@ Scope: com.kdwl.audi (static). Personal-use project for my own car/account; sour
 
 4. 审核通过后 XposedBot 会建 `Xposed-Modules-Repo/<包名>` 仓库并邮件邀请你，
    接受邀请即可成为该仓库维护者；去网页端把该仓库 **description 设为模块显示名**
-   （空 description 会导致索引器跳过）。
+   （空 description 会导致索引器跳过；**API token 权限不足，必须在网页改**）。
+   Bot 原话：满足全部要求（含 description）后 **3 个工作日**仍未出现在 App/网站才需再提 Issue
+   （`https://github.com/Xposed-Modules-Repo/submission/issues/<你的Issue号>`）。
+   description 改完的那一刻才开始算这 3 天——别拿建仓/发 Release 的时间当起点。
 
 ## 五、之后每次发版
 
-只在自己的仓库发 Release（tag = `版本Code-版本名`、带 APK），官方机器人 5~15 分钟内同步，
-LSPosed 客户端即可搜到/更新。`versionCode` 必须递增，否则不触发更新。
+只在自己的仓库发 Release（tag = `版本Code-版本名`、带 APK），官方机器人同步到
+`Xposed-Modules-Repo/<包名>` 仓库，再由 `modules.lsposed.org` 定时重建索引（约每几十分钟一次，
+页面顶部显示 `generated from GitHub releases on <时间>`）。`versionCode` 必须递增，否则不触发更新。
+发布到官方仓库≠立刻出现在 App，索引重建有延迟；**不要只替换 Release 附件**（不触发机器人），
+要改动 Release 内容或新建 Release。
 
 ## 六、常见坑
 
