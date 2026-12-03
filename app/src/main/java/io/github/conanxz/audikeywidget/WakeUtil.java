@@ -1,4 +1,4 @@
-package com.audikey.widget;
+package io.github.conanxz.audikeywidget;
 
 import android.content.ComponentName;
 import android.content.Context;

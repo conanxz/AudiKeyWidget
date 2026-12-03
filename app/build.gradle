@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace 'com.audikey.widget'
+    namespace 'io.github.conanxz.audikeywidget'
     compileSdk 35
 
     defaultConfig {
-        applicationId 'com.audikey.widget'
+        applicationId 'io.github.conanxz.audikeywidget'
         minSdk 28
         targetSdk 35
         versionCode 10605

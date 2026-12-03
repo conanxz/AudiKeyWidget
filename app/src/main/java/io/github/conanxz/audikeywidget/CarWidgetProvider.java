@@ -1,4 +1,4 @@
-package com.audikey.widget;
+package io.github.conanxz.audikeywidget;
 
 import android.app.PendingIntent;
 import android.appwidget.AppWidgetManager;
@@ -11,9 +11,9 @@ import android.widget.RemoteViews;
 /**
  * 奥智联车控桌面小部件。
  *
- * 数据来源：模块在奥智联进程内 hook 到车况后，通过广播 com.audikey.widget.DATA 把
+ * 数据来源：模块在奥智联进程内 hook 到车况后，通过广播 io.github.conanxz.audikeywidget.DATA 把
  *           续航/油量/温度/里程丢过来，本部件收到后缓存并刷新显示。
- * 按钮：解锁/上锁/寻车/更多 → 发广播 com.audikey.widget.CMD（由模块在奥智联进程内执行）。
+ * 按钮：解锁/上锁/寻车/更多 → 发广播 io.github.conanxz.audikeywidget.CMD（由模块在奥智联进程内执行）。
  *       更多 → 直接打开奥智联 App。
  *
  * 注意：小部件在桌面进程，和奥智联进程是两个进程；
@@ -21,9 +21,9 @@ import android.widget.RemoteViews;
  */
 public class CarWidgetProvider extends AppWidgetProvider {
 
-    public static final String ACTION_DATA = "com.audikey.widget.DATA";
-    public static final String ACTION_CMD = "com.audikey.widget.CMD";
-    public static final String ACTION_STATUS = "com.audikey.widget.STATUS";
+    public static final String ACTION_DATA = "io.github.conanxz.audikeywidget.DATA";
+    public static final String ACTION_CMD = "io.github.conanxz.audikeywidget.CMD";
+    public static final String ACTION_STATUS = "io.github.conanxz.audikeywidget.STATUS";
     private static final String SP = "audikey_widget";
 
     /** 用于状态提示自动恢复成时间 */

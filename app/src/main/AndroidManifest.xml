@@ -42,8 +42,8 @@
             android:label="奥智联车控 4×2 浅色">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.audikey.widget.DATA" />
-                <action android:name="com.audikey.widget.STATUS" />
+                <action android:name="io.github.conanxz.audikeywidget.DATA" />
+                <action android:name="io.github.conanxz.audikeywidget.STATUS" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
@@ -57,8 +57,8 @@
             android:label="奥智联车控 2×2 浅色">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.audikey.widget.DATA" />
-                <action android:name="com.audikey.widget.STATUS" />
+                <action android:name="io.github.conanxz.audikeywidget.DATA" />
+                <action android:name="io.github.conanxz.audikeywidget.STATUS" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
@@ -72,8 +72,8 @@
             android:label="奥智联车控 4×2 深色">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.audikey.widget.DATA" />
-                <action android:name="com.audikey.widget.STATUS" />
+                <action android:name="io.github.conanxz.audikeywidget.DATA" />
+                <action android:name="io.github.conanxz.audikeywidget.STATUS" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
@@ -87,8 +87,8 @@
             android:label="奥智联车控 2×2 深色">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.audikey.widget.DATA" />
-                <action android:name="com.audikey.widget.STATUS" />
+                <action android:name="io.github.conanxz.audikeywidget.DATA" />
+                <action android:name="io.github.conanxz.audikeywidget.STATUS" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

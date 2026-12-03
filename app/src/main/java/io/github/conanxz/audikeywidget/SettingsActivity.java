@@ -1,4 +1,4 @@
-package com.audikey.widget;
+package io.github.conanxz.audikeywidget;
 
 import android.app.Activity;
 import android.appwidget.AppWidgetManager;
@@ -95,7 +95,7 @@ public class SettingsActivity extends Activity {
                     .apply();
             // 无界面唤醒奥智联进程后再请求，进程没启动也能刷新
             WakeUtil.ensureAudiAlive(this);
-            Intent i = new Intent("com.audikey.widget.CMD");
+            Intent i = new Intent("io.github.conanxz.audikeywidget.CMD");
             i.setPackage("com.kdwl.audi");
             i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             i.putExtra("cmd", "data");
@@ -278,7 +278,7 @@ public class SettingsActivity extends Activity {
     /** 把油耗与模式同步给奥智联进程；进程没起来也不要紧，下次交互发 CMD 时还会再带一次 */
     private void syncFuelToAudi(String fuel, String mode) {
         try {
-            Intent i = new Intent("com.audikey.widget.CONFIG");
+            Intent i = new Intent("io.github.conanxz.audikeywidget.CONFIG");
             i.setPackage("com.kdwl.audi");
             i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             i.putExtra("fuel", fuel);

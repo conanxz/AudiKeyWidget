@@ -1,4 +1,4 @@
-package com.audikey.widget;
+package io.github.conanxz.audikeywidget;
 
 /**
  * 深色 4×2 小部件：车机风格配色。

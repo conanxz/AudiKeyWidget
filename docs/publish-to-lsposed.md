@@ -9,7 +9,7 @@
 
 | 官方要求 | 本项目现状 | 待办 |
 |---|---|---|
-| 包名符合 `io.github.<用户名>.*`（或自有域名 + TXT 验证） | `com.audikey.widget` ✗ | **必须改包名**（见下） |
+| 包名符合 `io.github.<用户名>.*`（或自有域名 + TXT 验证） | `io.github.conanxz.audikeywidget` ✗ | **必须改包名**（见下） |
 | 公开 GitHub 仓库，description 非空 | 代码只在本地 git | 解封后 `gh repo create` 并 push |
 | ≥1 个 Release，tag = `versionCode-versionName`（如 `10605-1.6.5`），带 APK 资产 | 无 Release，当前只有 debug 签名 | 配 release 签名后发首个 Release |
 | APK 用**固定 keystore** 签名（否则用户无法覆盖升级） | 未配置 signingConfig | 生成 keystore 并配置 |
@@ -24,7 +24,7 @@
 - **方案 B（快审通道）**：你有 `yyj.ac.cn`，可用 `cn.yyj.audikeywidget` 之类的自有域名包名，
   在域名根加 TXT 记录 `lsposed-modules-repo-verification=<GitHub用户名>` 可加速验证。
 
-改法：`app/build.gradle` 的 `namespace` + `applicationId`，全项目 `com.audikey.widget` 包名与
+改法：`app/build.gradle` 的 `namespace` + `applicationId`，全项目 `io.github.conanxz.audikeywidget` 包名与
 目录同步重命名（含 `xposed_init`、`HookEntry` 里的广播 action 字符串，注意 SettingsActivity 的
 组件名也随 namespace 变）。**改包名 = 手机上卸载旧版重装**，新签名用固定 keystore 后不会再折腾。
 

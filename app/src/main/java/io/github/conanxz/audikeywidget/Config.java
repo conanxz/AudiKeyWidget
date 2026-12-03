@@ -1,10 +1,10 @@
-package com.audikey.widget;
+package io.github.conanxz.audikeywidget;
 
 import android.content.Context;
 import android.content.SharedPreferences;
 
 /**
- * 共享配置。设置页与两个桌面部件都在 com.audikey.widget 进程，读写同一份 SP。
+ * 共享配置。设置页与两个桌面部件都在 io.github.conanxz.audikeywidget 进程，读写同一份 SP。
  * 注意：HookEntry 运行在奥智联进程，读不到这里的 SP；
  *       油耗通过设置页发出的 CONFIG 广播（extra）同步过去，见 SettingsActivity。
  */
