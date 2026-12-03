@@ -103,7 +103,10 @@ Scope: com.kdwl.audi (static). Personal-use project for my own car/account; sour
    （空 description 会导致索引器跳过；**API token 权限不足，必须在网页改**）。
    Bot 原话：满足全部要求（含 description）后 **3 个工作日**仍未出现在 App/网站才需再提 Issue
    （`https://github.com/Xposed-Modules-Repo/submission/issues/<你的Issue号>`）。
-   description 改完的那一刻才开始算这 3 天——别拿建仓/发 Release 的时间当起点。
+   **注意：3 个工作日只是兜底期限，不是实际等待时间。** 实测（2026-12-03）索引重建周期
+   约 20~60 分钟，description 设好后通常下一轮重建就收录（新模块 letmetouch 15:26 设 desc、
+   16:09 已进索引；老模块发版到进索引约 30~35 分钟）。因此 **description 要在建仓后第一时间设好**，
+   晚设几分钟刚好跨过一次抓取窗口，就要多等一轮。
 
 ## 五、之后每次发版
 
