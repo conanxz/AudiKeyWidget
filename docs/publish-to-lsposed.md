@@ -101,19 +101,22 @@ Scope: com.kdwl.audi (static). Personal-use project for my own car/account; sour
 4. 审核通过后 XposedBot 会建 `Xposed-Modules-Repo/<包名>` 仓库并邮件邀请你，
    接受邀请即可成为该仓库维护者；去网页端把该仓库 **description 设为模块显示名**
    （空 description 会导致索引器跳过；**API token 权限不足，必须在网页改**）。
-   Bot 原话：满足全部要求（含 description）后 **3 个工作日**仍未出现在 App/网站才需再提 Issue
-   （`https://github.com/Xposed-Modules-Repo/submission/issues/<你的Issue号>`）。
-   **注意：3 个工作日只是兜底期限，不是实际等待时间。** 实测（2026-12-03）索引重建周期
-   约 20~60 分钟，description 设好后通常下一轮重建就收录（新模块 letmetouch 15:26 设 desc、
-   16:09 已进索引；老模块发版到进索引约 30~35 分钟）。因此 **description 要在建仓后第一时间设好**，
-   晚设几分钟刚好跨过一次抓取窗口，就要多等一轮。
+   官方权威说明见 <https://github.com/Xposed-Modules-Repo/submission#important-notes>
+   与 <https://modules.lsposed.org/submission/>，不要靠邻仓时间反推。两条硬规则原文：
+   - "If your repository is incomplete, it won't be shown" —— 仓库不完整（含 description 为空）就完全不显示；
+   - "Update of your repository will automatically trigger build and be shown in 3 working days" ——
+     3 个工作日是**兜底期限**，超过才需要去 Issue 追问，不是 requirement 说必须等这么久。
+   实测（2026-12-03）：索引重建一般几十分钟一轮，description 设好后下一轮通常就收录。
+   因此 **description 要在建仓后第一时间设好**，晚设几分钟跨过抓取窗口就要多等一轮。
+   本项目 16:33 核实已收录：模块页 HTTP 200，module-list/1.json 第 1 页可见。
 
 ## 五、之后每次发版
 
 只在自己的仓库发 Release（tag = `版本Code-版本名`、带 APK），官方机器人同步到
-`Xposed-Modules-Repo/<包名>` 仓库，再由 `modules.lsposed.org` 定时重建索引（约每几十分钟一次，
-页面顶部显示 `generated from GitHub releases on <时间>`）。`versionCode` 必须递增，否则不触发更新。
-发布到官方仓库≠立刻出现在 App，索引重建有延迟；**不要只替换 Release 附件**（不触发机器人），
+`Xposed-Modules-Repo/<包名>` 仓库，再由 `modules.lsposed.org` 定时重建索引。
+首页直接标注 `generated from GitHub releases on <时间>`，可直接核对索引新鲜度。
+`versionCode` 必须递增，否则不触发更新。发布到官方仓库≠立刻出现在 App，索引重建有延迟；
+**不要只替换 Release 附件**（官方原话：editing only the release asset won't trigger the bot），
 要改动 Release 内容或新建 Release。
 
 ## 六、常见坑

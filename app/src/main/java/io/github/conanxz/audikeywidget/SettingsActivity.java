@@ -14,6 +14,7 @@ import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -29,8 +30,10 @@ public class SettingsActivity extends Activity {
     private Spinner[] spin4 = new Spinner[4];
     private Spinner[] spin2 = new Spinner[2];
     private RadioGroup rgFuelMode;
-    private TextView tvAutoInfo, tvSamples;
+    private TextView tvAutoInfo, tvSamples, tvBgStatus, tvPanelLVal, tvPanelDVal;
     private ScrollView mScroll;
+
+    private static final int REQ_PICK_BG = 7001;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -112,6 +115,7 @@ public class SettingsActivity extends Activity {
         updateFuelInfo();
 
         root.addView(section("② 左上角车型名"));
+        root.addView(hint("车型名可自由改，不限奥迪——填你自己的车即可。"));
         etTitle4 = input(Config.getTitle4(this), "4×2 小部件显示");
         etTitle2 = input(Config.getTitle2(this), "2×2 小部件显示");
         root.addView(label("4×2 小部件"));
@@ -119,7 +123,70 @@ public class SettingsActivity extends Activity {
         root.addView(label("2×2 小部件"));
         root.addView(etTitle2);
 
-        root.addView(section("③ 4×2 四个按钮功能"));
+        root.addView(section("③ 小部件背景图"));
+        root.addView(hint("默认车图人人相同；可从相册选任意图片当背景，四款小部件通用。"));
+        tvBgStatus = new TextView(this);
+        tvBgStatus.setTextSize(13);
+        tvBgStatus.setTextColor(0xFF2E7D32);
+        tvBgStatus.setPadding(0, dp(4), 0, dp(2));
+        root.addView(tvBgStatus);
+        LinearLayout bgRow = new LinearLayout(this);
+        bgRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button pickBg = new Button(this);
+        pickBg.setText("从相册选背景图");
+        LinearLayout.LayoutParams pb = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pickBg.setLayoutParams(pb);
+        pickBg.setOnClickListener(v -> {
+            try {
+                startActivityForResult(BgImageUtil.pickIntent(), REQ_PICK_BG);
+            } catch (Exception e) {
+                Toast.makeText(this, "打不开相册，请用系统文件管理器选图片", Toast.LENGTH_SHORT).show();
+            }
+        });
+        Button resetBg = new Button(this);
+        resetBg.setText("恢复默认");
+        LinearLayout.LayoutParams rb = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rb.leftMargin = dp(6);
+        resetBg.setLayoutParams(rb);
+        resetBg.setOnClickListener(v -> {
+            BgImageUtil.clear(this);
+            refreshWidgets();
+            updateBgStatus();
+            Toast.makeText(this, "已恢复默认车图", Toast.LENGTH_SHORT).show();
+        });
+        bgRow.addView(pickBg);
+        bgRow.addView(resetBg);
+        root.addView(bgRow);
+        updateBgStatus();
+
+        root.addView(section("④ 面板透明度"));
+        root.addView(hint("中间数据面板遮挡背景的程度：数值越小越透、越看得清车图。浅色/深色分开调。"));
+        tvPanelLVal = new TextView(this);
+        tvPanelDVal = new TextView(this);
+        root.addView(panelSlider("浅色面板", Config.getPanelAlpha(this, false), true, tvPanelLVal));
+        root.addView(tvPanelLVal);
+        root.addView(panelSlider("深色面板", Config.getPanelAlpha(this, true), false, tvPanelDVal));
+        root.addView(tvPanelDVal);
+        Button resetPanel = new Button(this);
+        resetPanel.setText("恢复默认透明度");
+        LinearLayout.LayoutParams rpp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rpp.topMargin = dp(4);
+        resetPanel.setLayoutParams(rpp);
+        resetPanel.setOnClickListener(v -> {
+            getSharedPreferences(Config.SP, MODE_PRIVATE).edit()
+                    .putString(Config.K_PANEL_L, String.valueOf(Config.DEF_PANEL_L))
+                    .putString(Config.K_PANEL_D, String.valueOf(Config.DEF_PANEL_D)).apply();
+            refreshWidgets();
+            updatePanelLabels();
+            Toast.makeText(this, "透明度已恢复默认", Toast.LENGTH_SHORT).show();
+        });
+        root.addView(resetPanel);
+        updatePanelLabels();
+
+        root.addView(section("⑤ 4×2 四个按钮功能"));
         root.addView(hint("“已验证”=实测通过；“未实测”=报文未验证，谨慎。危险指令需再点一次确认。"));
         for (int i = 0; i < 4; i++) {
             root.addView(label("第 " + (i + 1) + " 个按钮"));
@@ -127,7 +194,7 @@ public class SettingsActivity extends Activity {
             root.addView(spin4[i]);
         }
 
-        root.addView(section("④ 2×2 两个按钮功能"));
+        root.addView(section("⑥ 2×2 两个按钮功能"));
         for (int i = 0; i < 2; i++) {
             root.addView(label("第 " + (i + 1) + " 个按钮"));
             spin2[i] = spinner(Config.getBtn2(this, i));
@@ -164,6 +231,54 @@ public class SettingsActivity extends Activity {
         super.onResume();
         if (mScroll != null) mScroll.post(() -> mScroll.scrollTo(0, 0));
         updateFuelInfo(); // 重进页面时按最新缓存展示
+        if (tvBgStatus != null) updateBgStatus();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_BG && resultCode == RESULT_OK && data != null) {
+            boolean ok = BgImageUtil.save(this, data.getData());
+            refreshWidgets();
+            updateBgStatus();
+            Toast.makeText(this, ok ? "背景图已应用，四款小部件已刷新" : "图片读取失败，换一张试试",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void updateBgStatus() {
+        if (BgImageUtil.hasCustom(this)) {
+            tvBgStatus.setText("当前：自定义背景图（四款通用）");
+        } else {
+            tvBgStatus.setText("当前：默认车图");
+        }
+    }
+
+    /** 透明度滑块：progress 0~20 对应 0~100%，步进 5%（标题由下方 label 文本显示） */
+    private SeekBar panelSlider(String title, int initPct, boolean light, TextView label) {
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(20);
+        sb.setProgress(initPct / 5);
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                if (fromUser) {
+                    getSharedPreferences(Config.SP, MODE_PRIVATE).edit()
+                            .putString(light ? Config.K_PANEL_L : Config.K_PANEL_D,
+                                    String.valueOf(p * 5)).apply();
+                    refreshWidgets();
+                    updatePanelLabels();
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        sb.setTag(title);
+        return sb;
+    }
+
+    private void updatePanelLabels() {
+        tvPanelLVal.setText("浅色面板：" + Config.getPanelAlpha(this, false) + "%（默认 " + Config.DEF_PANEL_L + "%）");
+        tvPanelDVal.setText("深色面板：" + Config.getPanelAlpha(this, true) + "%（默认 " + Config.DEF_PANEL_D + "%）");
     }
 
     /** 展示自动算出的油耗与历史采样记录，供用户核对 */

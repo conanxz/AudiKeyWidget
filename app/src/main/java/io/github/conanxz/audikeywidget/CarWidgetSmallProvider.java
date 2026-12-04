@@ -171,6 +171,24 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
         return R.layout.widget_2x2;
     }
 
+    /** 恢复默认时的背景图，深色子类覆盖成深色车图 */
+    protected int getDefaultBgRes() {
+        return R.drawable.a4l_bg;
+    }
+
+    /** 是否深色主题，深色子类覆盖为 true */
+    protected boolean isDarkTheme() {
+        return false;
+    }
+
+    /** 按面板不透明度档位取对应 drawable 资源 id */
+    protected static int panelRes(android.content.Context c, boolean dark, int alpha) {
+        int pct = Math.max(0, Math.min(100, Math.round(alpha / 5f) * 5));
+        String name = (dark ? "panel_d_" : "panel_l_") + pct;
+        int id = c.getResources().getIdentifier(name, "drawable", c.getPackageName());
+        return id != 0 ? id : (dark ? R.drawable.panel_dark : R.drawable.panel_light);
+    }
+
     /** 深色子类覆盖：状态点用深绿 */
     protected int getOnlineDotRes(boolean online) {
         return online ? R.drawable.dot_green : R.drawable.dot_gray;
@@ -185,6 +203,17 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
         String time = sp.getString("time", "--:--");
         String status = sp.getString("status", "");
 
+        // 自定义背景图（四款通用）；恢复默认须显式 setImageViewResource 覆盖，
+        // 因为 RemoteViews 对已存在的小部件是 reapply 增量更新，不设置=保留上一次的 bitmap。
+        android.graphics.Bitmap bg = BgImageUtil.get(context);
+        if (bg != null) {
+            v.setImageViewBitmap(R.id.widget_bg_s, bg);
+        } else {
+            v.setImageViewResource(R.id.widget_bg_s, getDefaultBgRes());
+        }
+        // 面板不透明度：按浅/深各存的档位换带圆角的分档 drawable
+        v.setInt(R.id.widget_panel_s, "setBackgroundResource",
+                panelRes(context, isDarkTheme(), Config.getPanelAlpha(context, isDarkTheme())));
         v.setTextViewText(R.id.widget_title_s, Config.getTitle2(context));
         v.setTextViewText(R.id.widget_range_s, isBlank(range) ? "N/A" : range);
         v.setTextViewText(R.id.widget_fuel_s, isBlank(fuelPct) ? "N/A" : fuelPct);

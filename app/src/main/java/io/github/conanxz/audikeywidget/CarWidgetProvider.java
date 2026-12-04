@@ -215,6 +215,25 @@ public class CarWidgetProvider extends AppWidgetProvider {
         return R.layout.widget_4x2;
     }
 
+    /** 恢复默认时的背景图，深色子类覆盖成深色车图 */
+    protected int getDefaultBgRes() {
+        return R.drawable.a4l_bg;
+    }
+
+    /** 是否深色主题，深色子类覆盖为 true（决定面板透明度用哪一档、哪一色） */
+    protected boolean isDarkTheme() {
+        return false;
+    }
+
+    /** 按面板不透明度档位取对应 drawable 资源 id */
+    protected static int panelRes(android.content.Context c, boolean dark, int alpha) {
+        int pct = Math.max(0, Math.min(100, Math.round(alpha / 5f) * 5));
+        String name = (dark ? "panel_d_" : "panel_l_") + pct;
+        int id = c.getResources().getIdentifier(name, "drawable", c.getPackageName());
+        // 找不到就回退到原始 drawable（理论上 42 档齐全，正常不会发生）
+        return id != 0 ? id : (dark ? R.drawable.panel_dark : R.drawable.panel_light);
+    }
+
     /** 深色子类覆盖：状态点用深绿而不是浅绿 */
     protected int getOnlineDotRes(boolean online) {
         return online ? R.drawable.dot_green : R.drawable.dot_gray;
@@ -237,6 +256,17 @@ public class CarWidgetProvider extends AppWidgetProvider {
         String mileage = sp.getString("mileage", "--");
         String time = sp.getString("time", "--:--");
 
+        // 自定义背景图（四款通用）；恢复默认须显式 setImageViewResource 覆盖，
+        // 因为 RemoteViews 对已存在的小部件是 reapply 增量更新，不设置=保留上一次的 bitmap。
+        android.graphics.Bitmap bg = BgImageUtil.get(context);
+        if (bg != null) {
+            v.setImageViewBitmap(R.id.widget_bg, bg);
+        } else {
+            v.setImageViewResource(R.id.widget_bg, getDefaultBgRes());
+        }
+        // 面板不透明度：按浅/深各存的档位换带圆角的分档 drawable
+        v.setInt(R.id.widget_panel, "setBackgroundResource",
+                panelRes(context, isDarkTheme(), Config.getPanelAlpha(context, isDarkTheme())));
         v.setTextViewText(R.id.widget_title, Config.getTitle4(context));
         v.setTextViewText(R.id.widget_range, range);
         v.setTextViewText(R.id.widget_fuel_lbl, "剩余续航 · 油量 " + fuelPct + "%");

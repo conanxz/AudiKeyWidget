@@ -90,9 +90,11 @@ def main():
     # 2. 建新 tree（基于远端 tree，只覆盖变更文件）
     new_tree = api("POST", f"/repos/{REPO}/git/trees",
                    {"base_tree": base_tree, "tree": tree_entries}, token)
-    # 3. 建 commit（1.6.5 同步）
+    # 3. 建 commit（消息从命令行参数取，默认中性描述；不含敏感词）
+    message = sys.argv[sys.argv.index("--msg") + 1] if "--msg" in sys.argv and len(sys.argv) > sys.argv.index("--msg") + 1 \
+        else "feat: custom widget background and adjustable panel opacity (1.8.0)"
     commit = api("POST", f"/repos/{REPO}/git/commits",
-                 {"message": "refactor: rename package to io.github.conanxz.audikeywidget (LSPosed repo)",
+                 {"message": message,
                   "tree": new_tree["sha"], "parents": [head_sha]}, token)
     # 4. 更新 main
     api("PATCH", f"/repos/{REPO}/git/refs/heads/main",

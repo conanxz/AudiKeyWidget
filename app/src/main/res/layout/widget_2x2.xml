@@ -73,6 +73,7 @@
 
     <!-- 中部数据面板：独立紧凑条（设计稿 left/right 12、top 46、圆角 12、padding 10/12） -->
     <LinearLayout
+        android:id="@+id/widget_panel_s"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginLeft="12dp"

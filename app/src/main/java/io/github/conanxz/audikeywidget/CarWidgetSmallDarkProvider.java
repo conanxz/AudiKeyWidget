@@ -12,6 +12,16 @@ public class CarWidgetSmallDarkProvider extends CarWidgetSmallProvider {
     }
 
     @Override
+    protected int getDefaultBgRes() {
+        return R.drawable.a4l_bg_dark;
+    }
+
+    @Override
+    protected boolean isDarkTheme() {
+        return true;
+    }
+
+    @Override
     protected int getOnlineDotRes(boolean online) {
         return online ? R.drawable.dot_green_dark : R.drawable.dot_gray;
     }

@@ -26,12 +26,17 @@ public final class Config {
     public static final String K_BTN_4_3 = "btn4_3";
     public static final String K_BTN_2_0 = "btn2_0";
     public static final String K_BTN_2_1 = "btn2_1";
+    public static final String K_PANEL_L = "panel_alpha_light";   // 浅色面板不透明度 0~100
+    public static final String K_PANEL_D = "panel_alpha_dark";    // 深色面板不透明度 0~100
 
     public static final String DEF_FUEL = "8.8";
     public static final String FUEL_MODE_AUTO = "auto";
     public static final String FUEL_MODE_MANUAL = "manual";
     public static final String DEF_TITLE_4 = "A4L 45 TFSI";
     public static final String DEF_TITLE_2 = "A4L";
+    // 面板不透明度默认：浅色 88（≈原 #E0）、深色 70（原 #E6 太不透，看不清背景图，调低一档）
+    public static final int DEF_PANEL_L = 88;
+    public static final int DEF_PANEL_D = 70;
 
     /** 全部可选功能：key 与 HookEntry.buildCmd 里的 cmd 一一对应 */
     public static final String[] CMD_KEYS = {
@@ -40,7 +45,7 @@ public final class Config {
     /** 与 CMD_KEYS 对齐的显示名，标注实测状态 */
     public static final String[] CMD_LABELS = {
             "解锁（已验证）", "上锁（已验证）", "寻车（已验证）", "刷新车况（可靠）",
-            "启动（官方报文·未实测）", "熄火（官方报文·未实测）", "开空调（未实测）", "关空调（未实测）",
+            "启动（2026-12-04实测成功）", "熄火（官方报文·未实测）", "开空调（未实测）", "关空调（未实测）",
             "打开奥智联App", "无（禁用）"
     };
 
@@ -90,6 +95,20 @@ public final class Config {
 
     public static String getTitle2(Context c) {
         return def(sp(c).getString(K_TITLE_2, DEF_TITLE_2), DEF_TITLE_2);
+    }
+
+    /** 面板不透明度 0~100，按 5 对齐到预生成档位；非法值回默认 */
+    public static int getPanelAlpha(Context c, boolean dark) {
+        String key = dark ? K_PANEL_D : K_PANEL_L;
+        int def = dark ? DEF_PANEL_D : DEF_PANEL_L;
+        try {
+            int v = Integer.parseInt(sp(c).getString(key, String.valueOf(def)));
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            return Math.round(v / 5f) * 5;
+        } catch (Throwable t) {
+            return def;
+        }
     }
 
     public static String getBtn4(Context c, int slot) {
