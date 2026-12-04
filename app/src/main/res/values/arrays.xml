@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- LSPosed 静态作用域：奥智联，启用模块时默认勾选并标"推荐应用" -->
+    <string-array name="audi_scope">
+        <item>com.kdwl.audi</item>
+    </string-array>
+</resources>

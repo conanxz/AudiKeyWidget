@@ -17,6 +17,10 @@
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
+        <!-- 静态作用域声明：LSPosed 据此标记"推荐应用"并默认勾选 -->
+        <meta-data
+            android:name="xposedscope"
+            android:resource="@array/audi_scope" />
 
         <!-- 设置页：油耗 / 车型名 / 按钮功能 -->
         <activity
