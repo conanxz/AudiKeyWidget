@@ -39,6 +39,13 @@
             </intent-filter>
         </activity>
 
+        <!-- 油耗采样历史二级页：全部记录可滚动查看 -->
+        <activity
+            android:name=".FuelHistoryActivity"
+            android:exported="false"
+            android:label="历史采样记录"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+
         <!-- 桌面小部件：4×2 完整版 -->
         <receiver
             android:name=".CarWidgetProvider"

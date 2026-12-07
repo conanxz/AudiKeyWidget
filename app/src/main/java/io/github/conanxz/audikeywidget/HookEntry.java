@@ -1135,7 +1135,10 @@ public class HookEntry implements IXposedHookLoadPackage {
     }
 
     /** 总量法统计：Σ有效耗油(L) 与 Σ有效里程(km)。样本<2条返回 null。
-     *  有效段 = 里程增量≥1km 且 油量下降（原地/加油段跳过）。 */
+     *  里程：所有增量≥1km 的段全部计入——油表是整数升量化，"油量没动"的段同样
+     *  在烧油（不足 1 升的量体现在下一次下降里），剔除会把里程砍掉两成多、油耗被
+     *  严重抬高（2026-12-07 用户实测：14L/103km 被算成 14L/79km=17.7）。
+     *  耗油：只累计油量下降段的 df（无加油/无回弹时等价于窗口净耗油）。 */
     private static float[] fuelTotals(java.util.List<int[]> s) {
         if (s == null || s.size() < 2) return null;
         float totalOil = 0f, totalKm = 0f;
@@ -1143,10 +1146,10 @@ public class HookEntry implements IXposedHookLoadPackage {
             int[] prev = s.get(i - 1);
             int[] cur = s.get(i);
             int dm = cur[0] - prev[0];   // 里程增量
-            int df = prev[1] - cur[1];   // 油量减少量（负=加油）
-            if (dm < MIN_DELTA_KM || df <= 0) continue;
-            totalOil += df;
+            int df = prev[1] - cur[1];   // 油量减少量（负=加油/回弹）
+            if (dm < MIN_DELTA_KM) continue;
             totalKm += dm;
+            if (df > 0) totalOil += df;
         }
         return new float[]{totalOil, totalKm};
     }

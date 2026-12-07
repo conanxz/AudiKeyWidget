@@ -31,6 +31,7 @@ public class SettingsActivity extends Activity {
     private Spinner[] spin2 = new Spinner[2];
     private RadioGroup rgFuelMode;
     private TextView tvAutoInfo, tvSamples, tvBgStatus, tvPanelLVal, tvPanelDVal;
+    private Button btnSamples;
     private ScrollView mScroll;
 
     private static final int REQ_PICK_BG = 7001;
@@ -83,6 +84,17 @@ public class SettingsActivity extends Activity {
         tvSamples.setPadding(dp(8), dp(4), dp(8), dp(4));
         tvSamples.setBackgroundColor(0xFFF7F9FC);
         root.addView(tvSamples);
+
+        // 全部记录放二级页（2026-12-07 用户定的方案）：设置页保持紧凑，50 条也放得下
+        btnSamples = new Button(this);
+        btnSamples.setText("查看全部采样记录");
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sp.topMargin = dp(2);
+        btnSamples.setLayoutParams(sp);
+        btnSamples.setOnClickListener(v ->
+                startActivity(new Intent(this, FuelHistoryActivity.class)));
+        root.addView(btnSamples);
 
         Button refreshData = new Button(this);
         refreshData.setText("刷新车况数据");
@@ -304,32 +316,11 @@ public class SettingsActivity extends Activity {
             tvSamples.setText("历史采样：暂无。每次刷新车况会记一条 (里程, 油量)，攒够后自动反推油耗。");
             return;
         }
-        String[] arr = samples.split(",");
-        StringBuilder sb = new StringBuilder("历史采样（最近 ").append(arr.length).append(" 条，里程km→油量L）：\n");
-        sb.append("（按总耗油÷总里程算，覆盖约两周，长短途一起摊）\n");
-        int start = Math.max(0, arr.length - 8); // 最多显示最近 8 条
-        for (int i = start; i < arr.length; i++) {
-            String[] p = arr[i].split(":");
-            if (p.length < 2) continue;
-            String line = "第" + (i + 1) + "次  " + p[0] + "km → " + p[1] + "L";
-            if (i > start) {
-                String[] q = arr[i - 1].split(":");
-                if (q.length >= 2) {
-                    try {
-                        int dm = Integer.parseInt(p[0]) - Integer.parseInt(q[0]);
-                        int df = Integer.parseInt(q[1]) - Integer.parseInt(p[1]);
-                        if (dm >= 2 && df > 0) {
-                            float per = df * 100f / dm;
-                            line += "   段耗 " + String.format(java.util.Locale.US, "%.1f", per) + "L/100km";
-                        } else if (df < 0) {
-                            line += "   （加油）";
-                        }
-                    } catch (Throwable ignored) { }
-                }
-            }
-            sb.append(line).append('\n');
+        // 设置页只显最近 8 条保持紧凑；简算核对行保留在此，全部记录去二级页看
+        tvSamples.setText(FuelHistoryActivity.buildReport(samples, false));
+        if (btnSamples != null) {
+            btnSamples.setText("查看全部采样记录（共 " + samples.split(",").length + " 条）");
         }
-        tvSamples.setText(sb.toString());
     }
 
     private String fuelText() {
