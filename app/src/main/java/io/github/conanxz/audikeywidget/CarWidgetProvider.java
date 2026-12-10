@@ -121,13 +121,14 @@ public class CarWidgetProvider extends AppWidgetProvider {
                     } catch (Throwable ignored) { }
                 }
             }, 4000);
-            // 12 秒仍无回执 → 明确提示无响应（最多补发一次，不无限重试）
+            // 12 秒仍无回执 → 说明模块没接上（App 进程没起来）。不再自动去拉界面，
+            // 直接引导用户按"更多"自己打开奥智联——人在车边，App 一起来功能就都正常了。
             H.postDelayed(new Runnable() {
                 @Override public void run() {
                     SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
                     if (s.getLong("status_at", 0L) < clickAt) {
                         SharedPreferences.Editor se = s.edit()
-                                .putString("status", isRefresh ? "刷新较慢·稍候" : "无响应·稍候重试");
+                                .putString("status", isRefresh ? "刷新较慢·稍候" : "请按更多打开App");
                         // 保留 refresh 标记，待后续任意 DATA 到达自动清除提示
                         if (!isRefresh) se.putString("status_kind", "");
                         se.apply();
@@ -332,6 +333,10 @@ public class CarWidgetProvider extends AppWidgetProvider {
             v.setOnClickPendingIntent(btnId, openAppIntent(context));
             return;
         }
+        // ★ 2026-12-10 五版（泳杰酱：按一下不能黑一下，哪怕半秒也不行）：
+        //   彻底不用中转页。所有按钮直接走广播回环 → 由模块在奥智联进程里处理。
+        //   App 在后台时零拉起零闪；进程死了由 WakeUtil 无界面唤醒，仍不启动界面。
+        //   网络和蓝牙都不成，才提示用户按"更多"自己打开 App。
         Intent i = new Intent(ACTION_CMD);
         i.setClass(context, getClass());
         i.putExtra("cmd", cmd);
@@ -340,6 +345,15 @@ public class CarWidgetProvider extends AppWidgetProvider {
         if (android.os.Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
         v.setOnClickPendingIntent(btnId,
                 PendingIntent.getBroadcast(context, 100 + slot, i, flags));
+    }
+
+    /**
+     * 哪些指令必须先经中转页拉起奥智联。
+     * 2026-12-10 五版起**恒为 false**：中转页会带来闪一下的窗口切换，泳杰酱不接受；
+     * 现在全靠"模块在奥智联进程里后台处理 + WakeUtil 无界面唤醒"，不启动任何界面。
+     */
+    static boolean needsBleBridge(String cmd) {
+        return false;
     }
 
     /** 点续航数字 → 打开本模块设置页（油耗/车型/按钮配置） */

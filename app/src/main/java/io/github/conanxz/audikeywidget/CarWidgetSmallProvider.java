@@ -89,13 +89,13 @@ public class CarWidgetSmallProvider extends AppWidgetProvider {
                     } catch (Throwable ignored) { }
                 }
             }, 4000);
-            // 12 秒仍无回执 → 明确提示无响应（最多补发一次，不无限重试）
+            // 12 秒仍无回执 → 引导用户按"更多"自己打开奥智联（不自动拉界面）
             H.postDelayed(new Runnable() {
                 @Override public void run() {
                     SharedPreferences s = app.getSharedPreferences(SP, Context.MODE_PRIVATE);
                     if (s.getLong("status_at", 0L) < clickAt) {
                         SharedPreferences.Editor se = s.edit()
-                                .putString("status", isRefresh ? "刷新较慢·稍候" : "无响应·稍候重试");
+                                .putString("status", isRefresh ? "刷新较慢·稍候" : "请按更多打开App");
                         if (!isRefresh) se.putString("status_kind", "");
                         se.apply();
                         refreshAll(app);

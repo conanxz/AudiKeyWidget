@@ -95,6 +95,11 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static boolean sReceiverRegistered = false;
     private static Context sAppCtx;
     private static volatile boolean sBleConnected = false;
+    /** 本次进程内是否已把官方界面拉起过（防止网络失败回退时重复顶到前台） */
+    private static volatile boolean sAudiBroughtUp = false;
+    /** BLE 连接串行化：后台预热与按需连接不能并发，否则官方 SDK 直接回 CONNECTING_ERR */
+    private static final Object sBleLock = new Object();
+    private static volatile boolean sBleWarming = false;
 
     /** 报文写法：0=官方写法（明文 btCmd + netDict 字符串 + verifyPwd=true + 无 nextCmd），车边实测锁车/寻车/解锁全成功 */
     private static volatile int sVariant = 0;
@@ -102,6 +107,8 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static volatile long sProbeFailUntil = 0L;
     /** 正在执行用户指令，避免探针和指令抢同一条 BLE 链路 */
     private static final AtomicBoolean sBusy = new AtomicBoolean(false);
+    /** 是否已给官方 SDK 补过 initWithPrefix 等价初始化（修 activitys=null 的 NPE） */
+    private static volatile boolean sSdkInited = false;
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lp) {
@@ -113,12 +120,51 @@ public class HookEntry implements IXposedHookLoadPackage {
         if (PKG.equals(lp.processName)) {
             try { hookAppOnCreate(lp); } catch (Throwable t) { log("hookAppOnCreate 失败: " + t); }
         }
+        try { hookAudiBackgroundLaunch(lp); } catch (Throwable t) { log("hookAudiBackgroundLaunch 失败: " + t); }
         try { hookNativeSendCmd(lp); } catch (Throwable t) { log("hookNativeSendCmd 失败: " + t); }
         try { hookBleLinkMethods(lp); } catch (Throwable t) { log("hookBleLinkMethods 失败: " + t); }
         try { hookSendPipeline(lp); } catch (Throwable t) { log("hookSendPipeline 失败: " + t); }
     }
 
     // ==================== 广播触发 ====================
+
+    /**
+     * 后台拉起（2026-12-10 泳杰酱要求：按按钮不能变成"打开 App"）。
+     * 冷启动要连蓝牙，必须让官方 App 自己走完首页初始化；但用户不希望界面被顶到前台。
+     * 做法：中转页拉起时带 audikey_bg 标记，官方首页 onResume 一结束就 moveTaskToBack，
+     * 界面不占前台，JS 与原生蓝牙初始化照常跑完。
+     */
+    private void hookAudiBackgroundLaunch(final XC_LoadPackage.LoadPackageParam lp) {
+        String[] names = {"io.dcloud.PandoraEntryActivity", "io.dcloud.PandoraEntry"};
+        for (final String n : names) {
+            try {
+                Class<?> cls = de.robv.android.xposed.XposedHelpers.findClass(n, lp.classLoader);
+                XposedBridge.hookAllMethods(cls, "onResume", new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam p) {
+                        try {
+                            final android.app.Activity a = (android.app.Activity) p.thisObject;
+                            final android.content.Intent it = a.getIntent();
+                            if (it == null || !it.getBooleanExtra("audikey_bg", false)) return;
+                            it.removeExtra("audikey_bg");
+                            new android.os.Handler(android.os.Looper.getMainLooper())
+                                    .postDelayed(new Runnable() {
+                                        @Override public void run() {
+                                            try {
+                                                a.moveTaskToBack(true);
+                                                log("[BG] 已退到后台，界面不占前台");
+                                            } catch (Throwable ignored) { }
+                                        }
+                                    }, 150);
+                            log("[BG] 命中后台拉起标记: " + n);
+                        } catch (Throwable ignored) { }
+                    }
+                });
+                log("[BG] hooked " + n + ".onResume");
+            } catch (Throwable t) {
+                log("[BG] hook " + n + " 跳过: " + causeOf(t));
+            }
+        }
+    }
 
     private void hookAppOnCreate(final XC_LoadPackage.LoadPackageParam lp) {
         XposedBridge.hookAllMethods(Application.class, "onCreate", new XC_MethodHook() {
@@ -161,6 +207,10 @@ public class HookEntry implements IXposedHookLoadPackage {
                     return;
                 }
                 final String cmd = i.getStringExtra("cmd");
+                // 来自中转页的指令：App 已由中转页拉起，标记好，回退蓝牙时不再重复顶到前台
+                if (i.getBooleanExtra("waitBle", false)) sAudiBroughtUp = true;
+                // 有序广播回执：中转页据此判断第一次是否送达，没送达才补发，绝不双发指令
+                try { setResultCode(1); setResultData("got"); } catch (Throwable ignored) { }
                 // 每次交互都带上当前油耗/模式，作为广播丢失时的兜底同步
                 String fuel = i.getStringExtra("fuel");
                 String mode = i.getStringExtra("mode");
@@ -193,6 +243,8 @@ public class HookEntry implements IXposedHookLoadPackage {
                 new android.os.Handler(android.os.Looper.getMainLooper());
         refreshH.postDelayed(new Runnable() {
             @Override public void run() {
+                // 先推缓存（秒出、不断网也能显示上次真实车况），再拉网络刷新；
+                // 顺序无碍——缓存来自我们自己上次成功的网络数据，不再是奥智联旧快照。
                 pushCarDataToWidget();
                 refreshObdFromNet();
                 refreshH.postDelayed(this, 15 * 60 * 1000L);
@@ -227,6 +279,14 @@ public class HookEntry implements IXposedHookLoadPackage {
             if (changed) ed.apply();
             log("[CFG] 油耗=" + String.format(java.util.Locale.US, "%.1f", sFuelPer100km)
                     + " L/100km 模式=" + (sFuelModeManual ? "手填固定" : "自动反推"));
+            // 手填值/模式变化后立刻用当前缓存车况重推一次（2026-12-10 修手填后数据卡死）：
+            // 之前只改内存不重推，widget 续航一直用旧油耗算、油量/里程也不刷新，
+            // 必须等手动点"刷新车况数据"才更新。重推用 nowCarObd 缓存+新油耗重算，
+            // sampleAndEstimateFuel 在里程不增长时跳过写采样，不会污染历史。
+            if (changed) {
+                log("[CFG] 配置变化，重推 widget 续航/油量/里程");
+                pushCarDataToWidget();
+            }
         } catch (Throwable ignored) { }
     }
 
@@ -258,45 +318,167 @@ public class HookEntry implements IXposedHookLoadPackage {
         final Cmd c = buildCmd(cmd);
         if (c == null) { log("[CMD] 未知指令: " + cmd); notifyStatus("未知指令"); return; }
 
-        final long t0 = System.currentTimeMillis();
-        boolean ble = isBleConnected();
-        log("[CH] 指令=" + c.label + "(" + cmd + ") 蓝牙连接=" + ble
-                + " btCmd=" + c.btCmd + " netCmd=" + c.netCmd);
-
-        if (!ble) {
-            notifyStatus(c.label + "·连接蓝牙中");
-            String[] cred = readCreds();
-            // 没网时蓝牙是唯一出路，多等一会儿；有网就快点失败转网络
-            long wait = networkAvailable() ? 2500 : 5000;
-            if (cred[1] != null && cred[2] != null) {
-                ble = connectBle(cred[0], cred[1], cred[2], wait);
-            } else {
-                log("[CH] 缺 machineId/secret，无法主动连蓝牙");
-            }
-            log("[CH] 主动连蓝牙 → " + (ble ? "成功" : "失败"));
-        }
-
-        if (ble) {
-            sBusy.set(true);
-            notifyStatus(c.label + "·蓝牙 发送中");
-            mainPost(new Runnable() {
-                @Override public void run() { sendBle(c, t0, true, realOrder(), 0); }
-            });
+        // 并发拦截（2026-12-09 连点事故）：上一条指令还在执行时，新的锁/解锁点击直接丢弃。
+        // 之前真实指令入口不检查 sBusy，连点 N 次 = N 条指令同时塞进 BLE 通道，
+        // 既把回调拖慢到 5~6s，又让车收到一串指令。响应快慢取决于通道里只有一条指令。
+        if (sBusy.get()) {
+            log("[CMD] ⊘ 上一条仍在执行，丢弃本次 " + cmd);
+            notifyStatus(shorten(c.label + "·上一条执行中，稍后再按", 24));
             return;
         }
 
-        if (c.netCmd == null || c.netCmd.length() == 0) {
+        final long t0 = System.currentTimeMillis();
+        boolean hasNetCmd = c.netCmd != null && c.netCmd.length() > 0;
+
+        // ★ 通道策略（2026-12-10 二版，泳杰酱设计的"快慢分层"）：
+        // 实测（12-10 日志）：蓝牙已连上时 2328/2334ms，网络 2691/4221ms —— 蓝牙更快，
+        // 网络的优势是"确定性"（不看进程/GATT 状态，有明确 HTTP 回执），不是速度。
+        // 所以分两层：
+        //   ① 蓝牙已在连着（官方进程活着、GATT 没断）→ 直走 BLE，2.3s 最快路径；
+        //   ② 蓝牙没连 → 网络优先（稳定），失败再回退 BLE；成功后顺手后台预热连接，
+        //      下次按就能走 ① 的 2.3s。
+        //   ③ 纯无网 → 只能 BLE。
+        boolean bleReady = isBleConnected();
+        log("[CH] 指令=" + c.label + "(" + c.tag + ") 蓝牙连接=" + bleReady
+                + " 网络=" + networkAvailable());
+        if (bleReady && hasNetCmd) {
+            sendViaBle(c, t0);   // 已连：跳过连接等待，直接发，实测 2.3s
+            return;
+        }
+
+        if (hasNetCmd && networkAvailable()) {
+            sBusy.set(true); // 网络发送期间也锁，防连点发一串指令到车
+            // ★ 2026-12-10 四版（泳杰酱：无感，别每次点都开 App）：
+            //   这里**不再拉起官方界面**。网络能成就结束；网络失败回退蓝牙时，
+            //   才由 sendViaBle 走"后台调官方 SDK 连接"，仍然不拉界面。
+            notifyStatus(c.label + "·网络 发送中");
+            sendNet(c, true);
+            return;
+        }
+
+        // 无网络指令（obd）：直接拉取车况（纯网络 HTTP）
+        if (!hasNetCmd) {
             notifyStatus(c.label + "·网络 拉取中");
             refreshObdFromNet();
             return;
         }
-        if (!networkAvailable()) {
-            log("[CH] ✗ 蓝牙连不上且当前无网络，指令放弃");
-            notifyStatus(c.label + "·失败 无网无蓝牙");
+
+        // 到这里 = 无网络但有 netCmd → 唯一出路 BLE
+        sendViaBle(c, t0);
+    }
+
+    /** BLE 兜底通道：连接（已连则跳过）→ 发送。网络优先失败回退、纯无网场景共用。 */
+    private void sendViaBle(final Cmd c, final long t0) {
+        boolean ble = isBleConnected();
+        log("[CH] 指令=" + c.label + "(" + c.tag + ") 蓝牙连接=" + ble
+                + " btCmd=" + c.btCmd + " netCmd=" + c.netCmd);
+        if (!ble) {
+            // ★ 2026-12-10 四版（泳杰酱：无感启动，不许点一次弹一次 App）：
+            //   官方进程此刻必然活着（这段代码就跑在它里面），直接在后台调官方 SDK 的
+            //   connect 建 GATT —— 调的是官方代码、官方适配器，不是自写蓝牙协议；
+            //   全程不启动 Activity，用户看不到任何东西。
+            //   只有连续失败到阈值才打开 App 并停留，交给用户手动点（见下）。
+            String[] cred = readCreds();
+            if (cred[1] != null && cred[2] != null) {
+                notifyStatus(c.label + "·连接蓝牙中");
+                log("[CH] 蓝牙未连 → 后台调官方 SDK connect（无感，不拉界面）");
+                try {
+                    ble = connectBleGuarded(cred[0], cred[1], cred[2], BLE_BG_CONNECT_MS);
+                } catch (Throwable t) {
+                    log("[CH] 后台连接异常: " + causeOf(t));
+                }
+                log("[CH] 后台连接 → " + (ble ? "成功" : "失败"));
+            } else {
+                log("[CH] 缺 machineId/secret，无法后台连接");
+            }
+
+            if (!ble) {
+                int streak = bumpBleFail();
+                log("[CH] 蓝牙连续失败 " + streak + "/" + BLE_FAIL_TO_OPEN_APP);
+                if (streak >= BLE_FAIL_TO_OPEN_APP) {
+                    resetBleFail();
+                    // ★ 2026-12-10 五版（泳杰酱）：绝不自动把界面顶到用户面前。
+                    //   网络和蓝牙都不成，就明确提示他自己按"更多"打开奥智联——
+                    //   人在车边，App 一起来功能就都正常了。
+                    log("[CH] 网络+蓝牙均失败 → 提示用户按'更多'打开奥智联");
+                    notifyStatus(c.label + "·请按更多打开App");
+                    sBusy.set(false);
+                    return;
+                }
+            }
+        }
+        if (ble) {
+            resetBleFail();   // 连上了就清零，下次失败重新计数
+            sBusy.set(true);
+            notifyStatus(c.label + "·蓝牙 发送中");
+            mainPost(new Runnable() {
+                @Override public void run() { sendBle(c, t0, false, realOrder(), 0); }
+            });
+            return; // sBusy 由 sendBle 的回调/看门狗释放
+        }
+        sBusy.set(false);
+        log("[CH] ✗ 蓝牙连不上，指令放弃");
+        notifyStatus(c.label + "·请按更多打开App");
+    }
+
+    /**
+     * 尝试把奥智联界面拉到前台。
+     * 正常路径是小部件按钮 → BridgeActivity（模块进程前台）→ 官方 App，
+     * 那条路系统不拦。这里是兜底：指令若从广播进来（危险指令无网场景），
+     * 官方进程直接 startActivity 在 Android 10+ 可能被拒，失败只记录、不阻断等待。
+     */
+    private void tryStartAudiUi() {
+        if (sAppCtx == null) return;
+        // 已经由中转页拉起过（或本进程本次已拉过）就不再重复拉起，
+        // 否则网络失败回退时会把用户已经退到后台的 App 又顶到前台
+        if (sAudiBroughtUp) {
+            log("[CH] 官方界面已在拉起/运行中，不重复拉起");
             return;
         }
-        notifyStatus(c.label + "·网络 发送中");
-        sendNet(c);
+        sAudiBroughtUp = true;
+        try {
+            android.content.Intent i = new android.content.Intent();
+            i.setComponent(new android.content.ComponentName("com.kdwl.audi", "io.dcloud.PandoraEntry"));
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    | android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            i.putExtra("audikey_bg", true);   // 让官方首页自己退回后台，别顶到用户面前
+            sAppCtx.startActivity(i);
+            log("[CH] 已请求拉起奥智联界面");
+        } catch (Throwable t) {
+            log("[CH] 拉起界面失败(后台启动限制，走中转页即可绕过): " + causeOf(t));
+        }
+    }
+
+    /**
+     * 兜底：连续失败后打开奥智联并**停留在前台**，让操作的人自己用 App 里的按键，
+     * 或检查 App 里蓝牙/网络到底连通没有（泳杰酱 2026-12-10 要求）。
+     * 与正常路径的区别：这里不 goHome、不打后台标记，界面留在用户面前。
+     */
+    private void openAudiAndStay() {
+        if (sAppCtx == null) return;
+        try {
+            android.content.Intent i = new android.content.Intent();
+            i.setComponent(new android.content.ComponentName("com.kdwl.audi", "io.dcloud.PandoraEntry"));
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                    | android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                    | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            sAppCtx.startActivity(i);
+            log("[CH] 已打开奥智联并停留（请用户手动操作）");
+        } catch (Throwable t) {
+            // Android 10+ 后台启动界面可能被拦：记日志即可，用户下次点按钮会再走一遍
+            log("[CH] 打开奥智联失败(后台启动限制): " + causeOf(t));
+        }
+    }
+
+    /** 轮询官方连接状态，等官方 App 自己把 GATT 建起来（官方建的连接，官方通道不被顶） */
+    private boolean waitOfficialBle() {
+        long end = System.currentTimeMillis() + BLE_WAIT_OFFICIAL_MS;
+        while (System.currentTimeMillis() < end) {
+            if (isBleConnected()) return true;
+            try { Thread.sleep(250); }
+            catch (InterruptedException e) { return false; }
+        }
+        return isBleConnected();
     }
 
     private Cmd buildCmd(String cmd) throws Throwable {
@@ -381,6 +563,18 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     private static final long BLE_WATCHDOG_MS = 3500;
     private static final long BLE_RETRY_GAP_MS = 600;
+    /** 官方 App 从被拉起 → 首页 JS 跑完 → 自己建好 GATT，实测约 4~8s，给 12s 余量 */
+    private static final long BLE_WAIT_OFFICIAL_MS = 12000;
+
+    /** 后台无感连接的超时：扫描 1~3s + 握手 2s，给 8s 余量（界面不拉起，失败也不打扰用户） */
+    private static final long BLE_BG_CONNECT_MS = 8000;
+    /** 连续失败几次后，才打开 App 停留让用户手动点（泳杰酱要的兜底） */
+    private static final int BLE_FAIL_TO_OPEN_APP = 2;
+    /** 蓝牙连续失败计数（进程内有效；成功一次即清零） */
+    private static int sBleFailStreak = 0;
+
+    private static synchronized int bumpBleFail() { return ++sBleFailStreak; }
+    private static synchronized void resetBleFail() { sBleFailStreak = 0; }
 
     /**
      * 报文写法（按官方 App 实测顺序）：
@@ -535,23 +729,17 @@ public class HookEntry implements IXposedHookLoadPackage {
                     + " nextCmd=" + (map.containsKey("nextCmd") ? "有" : "无"));
             invokeMaybeStatic(mgrCls, sendCMD, new Object[]{map, cb});
 
-            // 看门狗：没回调也算这次失败，换下一种写法
+            // 看门狗（2026-12-09 事故修复）：回调慢 ≠ 指令没发出去。实测 onSuccess 要 5~6s，
+            // 旧的 3500ms 一到就换写法重发，导致车实际收到 A/B/C/D 多条指令、越重发越慢。
+            // 现在超时只标记"已发送·待车辆回执"，绝不重发；迟到的 onSuccess/onFailure
+            // 因 finished 已置位会被回调里的 compareAndSet 自动忽略，不会重复通知。
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
                 @Override public void run() {
                     if (finished.compareAndSet(false, true)) {
-                        log("[BLE " + c.tag + "/" + VARIANT_NAME[variant] + "] ✗ "
-                                + BLE_WATCHDOG_MS + "ms 无回调");
-                        if (!last) {
-                            new android.os.Handler(android.os.Looper.getMainLooper())
-                                    .postDelayed(new Runnable() {
-                                        @Override public void run() {
-                                            sendBle(c, System.currentTimeMillis(), netFallback, variants, idx + 1);
-                                        }
-                                    }, BLE_RETRY_GAP_MS);
-                        } else {
-                            sBusy.set(false);
-                            notifyStatus(shorten(c.label + "·蓝牙 无响应", 24));
-                        }
+                        log("[BLE " + c.tag + "/" + VARIANT_NAME[variant] + "] ◷ "
+                                + BLE_WATCHDOG_MS + "ms 无回调，指令已发不再重发");
+                        sBusy.set(false);
+                        notifyStatus(shorten(c.label + "·已发送 待车辆回执", 24));
                     }
                 }
             }, BLE_WATCHDOG_MS);
@@ -655,10 +843,80 @@ public class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * 串行化后的连接入口：同一时刻只允许一个连接动作。
+     * 后台预热正在跑时，按需连接会等它出结果（拿到锁后再判一次状态），
+     * 避免两条 connect 撞在一起被官方 SDK 回 CONNECTING_ERR。
+     */
+    private boolean connectBleGuarded(String token, String mid, String secret, long timeoutMs) {
+        synchronized (sBleLock) {
+            if (isBleConnected()) return true;
+            return connectBle(token, mid, secret, timeoutMs);
+        }
+    }
+
+    /**
+     * ★ 2026-12-10 冷启动 BLE 全灭的决定性根因（日志坐实，非推测）：
+     * 官方 KDBTFuncManager.connect() 内部 new Handler() 用的是 Looper.myLooper()。
+     * 我们过去在 new Thread 起的后台线程里反射调 connect，myLooper()=null →
+     *   NullPointerException: Attempt to read from field 'android.os.MessageQueue
+     *   android.os.Looper.mQueue' on a null object reference in void Handler.<init>(...)
+     * connect 连第一行都没进去，扫描从未启动。官方 App 是在 Activity 主线程调的，所以永远正常。
+     * 修法：反射调用整体切到主线程执行，等待仍在调用方后台线程，既不 NPE 也不 ANR。
+     */
+    private boolean runOnMainAndWait(Runnable r, long waitMs) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            r.run();
+            return true;
+        }
+        final CountDownLatch done = new CountDownLatch(1);
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try { r.run(); } catch (Throwable ignored) { } finally { done.countDown(); }
+            }
+        });
+        try { return done.await(waitMs, TimeUnit.MILLISECONDS); }
+        catch (InterruptedException e) { return false; }
+    }
+
+    /**
+     * 后台预热蓝牙连接（2026-12-10 泳杰酱"快慢分层"方案的第二步）：
+     * 网络指令成功后顺手把 BLE 连起来，不断开；下次点小部件 isBleConnected()=true
+     * 就能直接走 2.3s 的蓝牙快路径，不用再等网络 4.2s。
+     * 只建连接、不发任何指令，失败也不影响任何 UI。
+     */
+    private void prewarmBle() {
+        if (sBleWarming || isBleConnected()) return;
+        sBleWarming = true;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String[] cred = readCreds();
+                    if (cred[1] == null || cred[2] == null) {
+                        log("[WARM] 缺 machineId/secret，跳过预热");
+                        return;
+                    }
+                    log("[WARM] ▶ 后台预热蓝牙连接（不为本次指令，只让下次更快）");
+                    boolean ok = connectBleGuarded(cred[0], cred[1], cred[2], 6000);
+                    log("[WARM] 预热结果=" + ok);
+                } catch (Throwable t) {
+                    log("[WARM] 预热异常(不影响指令): " + causeOf(t));
+                } finally {
+                    sBleWarming = false;
+                }
+            }
+        }, "audikey-warm").start();
+    }
+
     private boolean connectBle(String token, String mid, String secret, long timeoutMs) {
         if (!bluetoothOn()) { log("[BLE] 手机蓝牙未开，放弃连接"); return false; }
-        CountDownLatch latch = new CountDownLatch(1);
+        final CountDownLatch latch = new CountDownLatch(1);
         final boolean[] ok = {false};
+        final Throwable[] startErr = {null};
+        // ★ 2026-12-10：整段反射调用切主线程执行（官方 SDK 内部 new Handler() 依赖 Looper.myLooper()，
+        //   后台线程为 null 直接 NPE，connect 一行都进不去）。等待逻辑仍在调用方线程。
+        Runnable body = new Runnable() {
+            @Override public void run() {
         try {
             Class<?> mgr = findClass("com.kdwl.ble_plugin.KDManager", sCl);
             try { callMaybeStatic(mgr, "configToken", new Class<?>[]{String.class}, new Object[]{token}); }
@@ -666,7 +924,66 @@ public class HookEntry implements IXposedHookLoadPackage {
             try { callMaybeStatic(mgr, "configEnvironment", new Class<?>[]{int.class}, new Object[]{2}); }
             catch (Throwable ignored) { }
 
-            Class<?> cbCls = findClass("com.kdwl.ble_plugin.callback.IKDBleCallBack", sCl);
+            // ===== A 方案·借壳建连（2026-12-10 重写）=====
+            // 反编译坐实：KDManager.contentWithMachineId 内部 CheckPermissionUtils.lacksPermissions(activitys,...)
+            // 依赖静态字段 activitys（声明为 android.app.Activity）。昨天反射塞 Application 进去 →
+            // field 类型不匹配抛 IllegalArgumentException，连接从未建成（今天新日志逐行印证）。
+            // 正解：绕开 KDManager，直接调官方底层 KDBTFuncManager.connect()：
+            //   initialize(ctx) 设 context/bluetoothAdapter/deviceMirrorPool/state=-1（末行 activity=(Activity)ctx
+            //   会抛 ClassCastException，但前置副作用已生效，catch 掉即可）；
+            //   connect(true, mid, secret, IConnectCallback) → connectBle() 全程只用 this.context（Application 足够），
+            //   正是官方首页 2 秒连上的同一条链路，且不碰 activitys，彻底避开 NPE。
+            Class<?> cbCls = findClass("com.kdwl.ble_plugin.callback.IConnectCallback", sCl);
+            Class<?> kf = findClass("com.kdwl.ble_plugin.ble.KDBTFuncManager", sCl);
+
+            if (!sSdkInited && sAppCtx != null) {
+                try {
+                    // prefix="AD"：拼扫描设备名 AD+machineId后4位=AD6848
+                    java.lang.reflect.Field pf = findClass("com.kdwl.ble_plugin.utils.KDUniManagersUtil", sCl)
+                            .getDeclaredField("prefix");
+                    pf.setAccessible(true);
+                    pf.set(null, "AD");
+                    Method gi = kf.getDeclaredMethod("getInstance");
+                    gi.setAccessible(true);
+                    Object inst = gi.invoke(null);
+                    Method ini = kf.getDeclaredMethod("initialize", Context.class);
+                    ini.setAccessible(true);
+                    try { ini.invoke(inst, sAppCtx); }
+                    catch (Throwable tail) { log("[BLE] initialize 尾部activity赋值异常(已忽略): " + causeOf(tail)); }
+                    sSdkInited = true;
+                    log("[BLE] 借壳初始化完成(prefix=AD + initialize ctx)");
+                } catch (Throwable e) {
+                    log("[BLE] 借壳初始化失败(不阻断): " + causeOf(e));
+                }
+            }
+            // ★ 2026-12-10 冷启动连不上真正根因：官方 contentWithMachineId 里会调
+            //   setDeivceID()→BleConfig.setDevName(prefix+mid后4位)，扫描回调用
+            //   name.equals(devName) 匹配车。我们绕过 contentWithMachineId 直调底层，
+            //   漏了这步→devName=""→永远匹配不到→等满20s扫描超时。这里补上。
+            //   同时把 KDBTFuncManager.state 复位(-1)，清掉上次超时残留的 state=1
+            //   （connectBle 见 state==1 会直接回 CONNECTING_ERR 拒绝连接）。
+            try {
+                Class<?> bcCls = findClass("com.kdwl.ble_plugin.common.BleConfig", sCl);
+                Method bcGet = bcCls.getDeclaredMethod("getInstance");
+                bcGet.setAccessible(true);
+                Object bc = bcGet.invoke(null);
+                String devName = "AD" + (mid != null && mid.length() >= 4
+                        ? mid.substring(mid.length() - 4) : "");
+                Method bcSet = bcCls.getDeclaredMethod("setDevName", String.class);
+                bcSet.setAccessible(true);
+                bcSet.invoke(bc, devName);
+                log("[BLE] 补设 BleConfig.devName=" + devName + " (mid=" + mid + ")");
+                // state 复位：KDBTFuncManager.setState() 把 state=-1，避免卡在 1
+                Method st = kf.getDeclaredMethod("setState");
+                st.setAccessible(true);
+                Method gi2 = kf.getDeclaredMethod("getInstance");
+                gi2.setAccessible(true);
+                st.invoke(gi2.invoke(null));
+                log("[BLE] state 已复位=-1");
+            } catch (Throwable e) {
+                log("[BLE] 补devName/state失败(不阻断): " + causeOf(e));
+            }
+
             final CountDownLatch l = latch;
             Object cb = java.lang.reflect.Proxy.newProxyInstance(
                     sCl, new Class<?>[]{cbCls},
@@ -674,25 +991,36 @@ public class HookEntry implements IXposedHookLoadPackage {
                         @Override
                         public Object invoke(Object proxy, Method m, Object[] args) {
                             String n = m.getName();
-                            if ("onSuccess".equals(n)) { sBleConnected = true; ok[0] = true; l.countDown(); }
-                            else if ("onFailure".equals(n)) { sBleConnected = false; l.countDown(); }
-                            log("[BLE 连接] " + n + (args != null && args.length > 0 ? " " + dumpMap(args[0]) : ""));
+                            if ("onConnectSuccess".equals(n)) { sBleConnected = true; ok[0] = true; l.countDown(); }
+                            else if ("onConnectFailure".equals(n)) { sBleConnected = false; l.countDown(); }
+                            else if ("onDisconnect".equals(n)) { sBleConnected = false; l.countDown(); }
+                            log("[BLE 连接] " + n + (args != null && args.length > 0 ? " " + args[0] : ""));
                             return null;
                         }
                     });
 
-            Method m = mgr.getDeclaredMethod("contentWithMachineId", String.class, String.class, cbCls);
-            m.setAccessible(true);
-            log("[BLE] ▶ contentWithMachineId(" + mid + ") 上限=" + timeoutMs + "ms");
-            invokeMaybeStatic(mgr, m, new Object[]{mid, secret, cb});
+            Method conn = kf.getDeclaredMethod("connect", boolean.class, String.class, String.class, cbCls);
+            conn.setAccessible(true);
+            log("[BLE] ▶ 借壳 connect(true," + mid + ") 上限=" + timeoutMs + "ms");
+            conn.invoke(null, true, mid, secret, cb);
 
-            boolean got = latch.await(timeoutMs, TimeUnit.MILLISECONDS);
-            log("[BLE] 连接结果=" + (ok[0] ? "成功" : (got ? "失败" : "超时(后台继续)")));
-            return ok[0];
-        } catch (Throwable t) {
-            log("[BLE] 连接异常: " + causeOf(t));
+                } catch (Throwable t) {
+                    startErr[0] = t;
+                }
+            }
+        };
+        runOnMainAndWait(body, 4000);
+        if (startErr[0] != null) {
+            log("[BLE] 连接异常: " + causeOf(startErr[0]) + " (thread=" + Thread.currentThread().getName() + ")");
             return false;
         }
+        try {
+            boolean got = latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            log("[BLE] 连接结果=" + (ok[0] ? "成功" : (got ? "失败" : "超时(后台继续)")));
+        } catch (InterruptedException e) {
+            log("[BLE] 等待被中断");
+        }
+        return ok[0];
     }
 
     private boolean networkAvailable() {
@@ -722,7 +1050,10 @@ public class HookEntry implements IXposedHookLoadPackage {
 
     // ==================== 通道 2：网络（VIP 远程） ====================
 
-    private void sendNet(final Cmd c) {
+    private void sendNet(final Cmd c) { sendNet(c, false); }
+
+    /** fallbackBle=true：网络明确失败后回退 BLE（仅网络优先主路径用；BLE 补发路径传 false 防循环） */
+    private void sendNet(final Cmd c, final boolean fallbackBle) {
         new Thread(new Runnable() {
             @Override public void run() {
                 long t0 = System.currentTimeMillis();
@@ -732,6 +1063,7 @@ public class HookEntry implements IXposedHookLoadPackage {
                     String token = cred[0], mid = cred[1];
                     if (token == null || mid == null) {
                         log("[NET] 缺 token/machineId");
+                        sBusy.set(false);
                         notifyStatus(c.label + "·网络 失败(未登录)");
                         return;
                     }
@@ -766,7 +1098,9 @@ public class HookEntry implements IXposedHookLoadPackage {
                     } catch (Throwable ignored) { }
 
                     if ("200".equals(status)) {
+                        sBusy.set(false);
                         notifyStatus(c.label + "·网络 成功");
+                        // 不再后台预热蓝牙（模块不碰官方 GATT，避免抢占官方通道）
                         if ("obd".equals(c.tag)) {
                             new android.os.Handler(android.os.Looper.getMainLooper())
                                     .postDelayed(new Runnable() {
@@ -774,11 +1108,25 @@ public class HookEntry implements IXposedHookLoadPackage {
                                     }, 800);
                         }
                     } else {
-                        notifyStatus(shorten(c.label + "·网络 失败 " + humanNetErr(status, message), 24));
+                        // 网络明确失败：车不在线/服务器拒绝等 → 按策略回退 BLE 近距离直连
+                        log("[NET " + c.tag + "] 业务失败 status=" + status + " fallbackBle=" + fallbackBle);
+                        sBusy.set(false);
+                        if (fallbackBle && "CMD_LOCK".equals(c.netCmd)) {
+                            log("[CH] 网络锁车失败 → 回退 BLE");
+                            sendViaBle(c, System.currentTimeMillis());
+                        } else {
+                            notifyStatus(shorten(c.label + "·网络 失败 " + humanNetErr(status, message), 24));
+                        }
                     }
                 } catch (Throwable t) {
                     log("[NET " + c.tag + "] 异常: " + causeOf(t));
-                    notifyStatus(c.label + "·网络 失败(超时)");
+                    sBusy.set(false);
+                    if (fallbackBle && "CMD_LOCK".equals(c.netCmd)) {
+                        log("[CH] 网络锁车异常 → 回退 BLE");
+                        sendViaBle(c, System.currentTimeMillis());
+                    } else {
+                        notifyStatus(c.label + "·网络 失败(超时)");
+                    }
                 } finally {
                     try { if (conn != null) conn.disconnect(); } catch (Throwable ignored) { }
                 }
@@ -811,6 +1159,13 @@ public class HookEntry implements IXposedHookLoadPackage {
                     JSONObject d = r.optJSONObject("data");
                     if (d == null) return;
                     pushCarData(d);
+                    // 缓存网络拉到的最新车况到我们自己的 SP：断网/配置变化重推时用它，
+                    // 不再回落到奥智联落盘的 nowCarObd 旧快照（里程/油量/外温可能是几天前的）。
+                    try {
+                        sAppCtx.getSharedPreferences(SP_CFG, Context.MODE_PRIVATE).edit()
+                                .putString("last_obd_json", d.toString())
+                                .putLong("last_obd_ts", System.currentTimeMillis()).apply();
+                    } catch (Throwable ignored) { }
                     log("[NET obd] 车况已从网络刷新");
                 } catch (Throwable t) {
                     log("[NET obd] 异常: " + causeOf(t));
@@ -900,9 +1255,22 @@ public class HookEntry implements IXposedHookLoadPackage {
     private void pushCarDataToWidget() {
         try {
             if (sAppCtx == null) return;
-            String raw = readStorage("nowCarObd");
-            if (raw == null) { log("[DATA] nowCarObd 为空"); return; }
-            JSONObject root = new JSONObject(raw);
+            // 优先读模块自己缓存的最近一次网络车况（真实、较新）；
+            // 没有才回落到奥智联 DCStorage 里的 nowCarObd（可能是几天前的旧快照，
+            // 里程/油量/外温都与当前不符，断网时推它就会显示成 79%/705km 那种错值）。
+            String raw = sAppCtx.getSharedPreferences(SP_CFG, Context.MODE_PRIVATE)
+                    .getString("last_obd_json", null);
+            long ts = sAppCtx.getSharedPreferences(SP_CFG, Context.MODE_PRIVATE)
+                    .getLong("last_obd_ts", 0L);
+            if (raw != null && System.currentTimeMillis() - ts < 7L * 24 * 3600 * 1000) {
+                log("[DATA] 用缓存车况(" + (System.currentTimeMillis() - ts) / 60000 + "分钟前)");
+                pushCarData(new JSONObject(raw));
+                return;
+            }
+            // 兜底：本地库 nowCarObd（官方 App 落盘的旧快照）
+            String old = readStorage("nowCarObd");
+            if (old == null) { log("[DATA] 车况缓存为空"); return; }
+            JSONObject root = new JSONObject(old);
             JSONObject d = root.optJSONObject("data");
             if (d == null) d = root;
             pushCarData(d);

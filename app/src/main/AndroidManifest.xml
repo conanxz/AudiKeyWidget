@@ -46,6 +46,15 @@
             android:label="历史采样记录"
             android:theme="@android:style/Theme.Material.Light.NoActionBar" />
 
+        <!-- 已废弃的占位空壳：仅为兼容老版本残留的 PendingIntent，点进来立刻 finish。
+             新版本所有按钮都直接走广播，不再经过任何界面。 -->
+        <activity
+            android:name=".BridgeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- 桌面小部件：4×2 完整版 -->
         <receiver
             android:name=".CarWidgetProvider"
