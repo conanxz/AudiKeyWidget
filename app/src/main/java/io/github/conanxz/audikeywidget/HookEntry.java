@@ -81,8 +81,9 @@ public class HookEntry implements IXposedHookLoadPackage {
     // ---- 真实油耗估算：从历史 (里程, 油量) 采样反推百公里油耗 ----
     private static final String SP_FUEL = "audikey_fuel_samples";
     private static final String KEY_FUEL_SAMPLES = "samples";
-    private static final int MAX_FUEL_SAMPLES = 50;   // 采样条数上限（用户明确要求：取近50次记录）
-    private static final int FUEL_WINDOW_DAYS = 14;   // 时间窗口：拉长到两周，覆盖工作日短途+周末长途
+    private static final int MAX_FUEL_SAMPLES = 300; // 采样条数上限（1.8.4：50 连一箱油都不够，放宽到 300）
+    private static final int FUEL_WINDOW_DAYS = 14;   // 时间窗口：只作用于油耗计算，不再裁剪/删除历史记录
+    private static final int SAMPLE_MIN_DELTA_KM = 5; // 采样降频：距上一条样本里程增长不足此值不新增采样（省条数配额）
     private static final int MIN_DELTA_KM = 1;        // 里程增量小于此值视为原地/加油，跳过
     private static final int REFUEL_MIN_L = 2;        // 残差检测下限：实测油量比预期高≥此值进疑似加油
     private static final float FUEL_MIN_OIL = 3f;     // 累计烧油≥此值(L)才出初步估计（低置信）
@@ -1288,9 +1289,11 @@ public class HookEntry implements IXposedHookLoadPackage {
      *   避免"最近全是3公里短途→算成15L、周末长途又被近期加权忽略"的畸形。
      *
      * 防脏数据：
-     *  - 时间窗口 FUEL_WINDOW_DAYS（默认14天）：拉长到两周，覆盖工作日短途+周末长途；
+     *  - 时间窗口 FUEL_WINDOW_DAYS（默认14天）：只作用于油耗计算（覆盖工作日短途+周末长途）；
+     *    历史记录按完整原始列表持久化，不再按窗口过滤后写回（1.8.4 修：以前过期行被物理删除）；
      *  - 里程不增长的旧快照（另一路数据源）直接跳过，采样水位单调递增；
-     *  - 采样上限 50 条（近50次），超出一并只保留最近的；
+     *  - 采样降频：距上一条样本里程增长不足 SAMPLE_MIN_DELTA_KM(5km) 不新增采样；
+     *  - 采样上限 300 条，超出只保留最近的；
      *  - 加油（油量上升）段自动排除；
      *  - 单段里程<1km（原地/加油）跳过；
      *  - 证据不足（累计里程<20km 或累计烧油<3L）或均值超合理区间时不出真实值；
@@ -1310,9 +1313,10 @@ public class HookEntry implements IXposedHookLoadPackage {
         android.content.SharedPreferences sp =
                 ctx.getSharedPreferences(SP_FUEL, Context.MODE_PRIVATE);
         String raw = sp.getString(KEY_FUEL_SAMPLES, "");
-        java.util.ArrayList<int[]> samples = new java.util.ArrayList<>();
+        java.util.ArrayList<int[]> hist = new java.util.ArrayList<>();
         long nowMs = System.currentTimeMillis();
-        long windowMs = FUEL_WINDOW_DAYS * 24L * 3600L * 1000L;
+        long nowSec = nowMs / 1000L;
+        long windowSec = FUEL_WINDOW_DAYS * 86400L;
         if (raw != null && !raw.isEmpty()) {
             for (String seg : raw.split(",")) {
                 String[] p = seg.split(":");
@@ -1322,11 +1326,17 @@ public class HookEntry implements IXposedHookLoadPackage {
                     int f = Integer.parseInt(p[1]);
                     long t = p.length >= 3 ? Long.parseLong(p[2]) : 0L;
                     if (m <= 0 || f <= 0) continue;
-                    // 超出时间窗口的老样本丢弃；无时间戳的旧格式数据保留兼容
-                    if (t > 0 && nowMs - t > windowMs) continue;
-                    samples.add(new int[]{m, f, (int) (t / 1000L)});
+                    // 1.8.4：历史记录全量保留（不再在这里丢掉超窗口行，否则写回时被物理删除）
+                    hist.add(new int[]{m, f, (int) (t / 1000L)});
                 } catch (Throwable ignored) { }
             }
+        }
+        // 计算视图 samples：只取 14 天窗口内的样本（无时间戳的旧格式/加油锚点样本保留兼容）。
+        // 时间窗口只作用于油耗计算，历史展示/条数统计用完整的 hist。
+        java.util.ArrayList<int[]> samples = new java.util.ArrayList<>();
+        for (int[] a : hist) {
+            if (a[2] > 0 && nowSec - a[2] > windowSec) continue;
+            samples.add(a);
         }
 
         int[] last = samples.isEmpty() ? null : samples.get(samples.size() - 1);
@@ -1344,12 +1354,19 @@ public class HookEntry implements IXposedHookLoadPackage {
         if (last != null && mileI <= last[0]) {
             if (last[0] - mileI > 200) {
                 samples.clear();
-                persistSamples(sp, samples);
+                hist.clear();
+                persistSamples(sp, hist);
                 clearPending(sp);
                 log("[FUEL] 里程大幅倒退(" + last[0] + "→" + mileI + ")，清空历史");
                 sFuelTier = 0;
                 return fallback;
             }
+            return finishDisplay(fuelTotals(samples), fallback);
+        }
+
+        // ⓪.5 采样降频（1.8.4）：距上一条采样里程增长不足 SAMPLE_MIN_DELTA_KM 就不新增记录，
+        //     避免短途/频繁刷新把条数配额很快烧完；本条车况仍按已有样本照常出估算。
+        if (last != null && mileI - last[0] < SAMPLE_MIN_DELTA_KM) {
             return finishDisplay(fuelTotals(samples), fallback);
         }
 
@@ -1389,10 +1406,16 @@ public class HookEntry implements IXposedHookLoadPackage {
                 int pendFuel = sp.getInt("pend_fuel", 0);
                 if (pendFuel >= FUEL_TANK_L - 2) pendFuel = FUEL_TANK_L;
                 samples.clear();
-                if (pendMile > 0 && pendFuel > 0)
-                    samples.add(new int[]{pendMile, pendFuel, 0});
-                samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
-                persistSamples(sp, samples);
+                hist.clear();
+                if (pendMile > 0 && pendFuel > 0) {
+                    int[] anchor = new int[]{pendMile, pendFuel, 0};
+                    samples.add(anchor);
+                    hist.add(anchor);
+                }
+                int[] fresh = new int[]{mileI, fuelI, (int) nowSec};
+                samples.add(fresh);
+                hist.add(fresh);
+                persistSamples(sp, hist);
                 clearPending(sp);
                 return prevDisp;   // 新一轮证据不足，显示过渡值，档位由 finishDisplay 标好
             } else {
@@ -1415,9 +1438,12 @@ public class HookEntry implements IXposedHookLoadPackage {
             log("[FUEL] 疑似加油(上次" + last[1] + "L 现实际" + fuelI + "L)，挂起待下一样本确认");
         }
 
-        samples.add(new int[]{mileI, fuelI, (int) (nowMs / 1000L)});
+        int[] added = new int[]{mileI, fuelI, (int) nowSec};
+        hist.add(added);
+        while (hist.size() > MAX_FUEL_SAMPLES) hist.remove(0);
+        samples.add(added);
         while (samples.size() > MAX_FUEL_SAMPLES) samples.remove(0);
-        persistSamples(sp, samples);
+        persistSamples(sp, hist);
         return finishDisplay(fuelTotals(samples), fallback);
     }
 

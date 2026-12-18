@@ -85,7 +85,7 @@ public class SettingsActivity extends Activity {
         tvSamples.setBackgroundColor(0xFFF7F9FC);
         root.addView(tvSamples);
 
-        // 全部记录放二级页（2026-12-07 用户定的方案）：设置页保持紧凑，50 条也放得下
+        // 全部记录放二级页（2026-12-07 用户定的方案）：设置页保持紧凑，上限 300 条也放得下
         btnSamples = new Button(this);
         btnSamples.setText("查看全部采样记录");
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(

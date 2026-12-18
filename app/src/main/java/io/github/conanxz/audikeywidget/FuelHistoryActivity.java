@@ -11,7 +11,7 @@ import android.widget.TextView;
 /**
  * 油耗采样历史二级页（2026-12-07 用户定的方案）：
  * 设置页只留最近 8 条不动高度，点"查看全部采样记录"进来这里——
- * 自带 ScrollView，全部条目随便滚，50 条或更多都放得下，不再受限。
+ * 自带 ScrollView，全部条目随便滚，最多 300 条也放得下，不再受限。
  */
 public class FuelHistoryActivity extends Activity {
 
@@ -59,7 +59,7 @@ public class FuelHistoryActivity extends Activity {
         String[] arr = samples.split(",");
         StringBuilder sb = new StringBuilder("历史采样（共 ").append(arr.length)
                 .append(" 条；里程km→油量L）：\n");
-        sb.append("（按总耗油÷总里程算，覆盖约两周，长短途一起摊）\n");
+        sb.append("（油耗计算只取近两周样本，长短途一起摊；历史记录全量保留，最多 300 条）\n");
         int start = full ? 0 : Math.max(0, arr.length - 8);
         for (int i = 0; i < arr.length; i++) {
             String[] p = arr[i].split(":");
