@@ -83,7 +83,6 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static final String KEY_FUEL_SAMPLES = "samples";
     private static final int MAX_FUEL_SAMPLES = 300; // 采样条数上限（1.8.4：50 连一箱油都不够，放宽到 300）
     private static final int FUEL_WINDOW_DAYS = 14;   // 时间窗口：只作用于油耗计算，不再裁剪/删除历史记录
-    private static final int SAMPLE_MIN_DELTA_KM = 5; // 采样降频：距上一条样本里程增长不足此值不新增采样（省条数配额）
     private static final int MIN_DELTA_KM = 1;        // 里程增量小于此值视为原地/加油，跳过
     private static final int REFUEL_MIN_L = 2;        // 残差检测下限：实测油量比预期高≥此值进疑似加油
     private static final float FUEL_MIN_OIL = 3f;     // 累计烧油≥此值(L)才出初步估计（低置信）
@@ -1292,7 +1291,7 @@ public class HookEntry implements IXposedHookLoadPackage {
      *  - 时间窗口 FUEL_WINDOW_DAYS（默认14天）：只作用于油耗计算（覆盖工作日短途+周末长途）；
      *    历史记录按完整原始列表持久化，不再按窗口过滤后写回（1.8.4 修：以前过期行被物理删除）；
      *  - 里程不增长的旧快照（另一路数据源）直接跳过，采样水位单调递增；
-     *  - 采样降频：距上一条样本里程增长不足 SAMPLE_MIN_DELTA_KM(5km) 不新增采样；
+     *  - 采样原则：里程有变化就新增一条（不降频、不抽样，保证每段数字可核对）；
      *  - 采样上限 300 条，超出只保留最近的；
      *  - 加油（油量上升）段自动排除；
      *  - 单段里程<1km（原地/加油）跳过；
@@ -1361,12 +1360,6 @@ public class HookEntry implements IXposedHookLoadPackage {
                 sFuelTier = 0;
                 return fallback;
             }
-            return finishDisplay(fuelTotals(samples), fallback);
-        }
-
-        // ⓪.5 采样降频（1.8.4）：距上一条采样里程增长不足 SAMPLE_MIN_DELTA_KM 就不新增记录，
-        //     避免短途/频繁刷新把条数配额很快烧完；本条车况仍按已有样本照常出估算。
-        if (last != null && mileI - last[0] < SAMPLE_MIN_DELTA_KM) {
             return finishDisplay(fuelTotals(samples), fallback);
         }
 
